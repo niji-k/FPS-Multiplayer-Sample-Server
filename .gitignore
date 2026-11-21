@@ -30,3 +30,16 @@
 *.exe
 *.out
 *.app
+
+# vcpkg manifest-mode install output
+vcpkg_installed/
+
+# Misc. files
+*.tlog
+/.vs
+*.log
+
+# Intermediate files
+*.pdb
+*.idb
+*.ilk
