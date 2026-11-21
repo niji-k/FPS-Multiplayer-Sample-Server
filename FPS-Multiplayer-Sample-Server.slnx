@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="FPS-Multiplayer-Sample-Server/FPS-Multiplayer-Sample-Server.vcxproj" Id="f5bc3673-de0e-4801-a187-248da7148c9a" />
+</Solution>
