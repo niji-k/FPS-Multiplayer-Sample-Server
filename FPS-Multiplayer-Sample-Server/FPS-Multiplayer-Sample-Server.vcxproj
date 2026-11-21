@@ -27,8 +27,6 @@
   </PropertyGroup>
   <PropertyGroup Label="Vcpkg">
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
-    <!-- MSVC fails (D8050) compiling dependencies under non-ASCII paths, so build them on an ASCII path. -->
-    <VcpkgAdditionalInstallOptions>--x-buildtrees-root=$(SystemDrive)\vcpkg-buildtrees</VcpkgAdditionalInstallOptions>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <Import Project="$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.props" Condition="'$(VcpkgPropsImported)' != 'true' And exists('$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.props')" />
