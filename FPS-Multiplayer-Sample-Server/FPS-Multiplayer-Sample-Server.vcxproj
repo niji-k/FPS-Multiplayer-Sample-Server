@@ -29,7 +29,6 @@
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-  <Import Project="$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.props" Condition="'$(VcpkgPropsImported)' != 'true' And exists('$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.props')" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
@@ -56,6 +55,8 @@
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
+  <!-- After the Configuration groups, so vcpkg sees UseDebugLibraries and links debug libs in Debug. -->
+  <Import Project="$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.props" Condition="'$(VcpkgPropsImported)' != 'true' And exists('$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.props')" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ImportGroup Label="ExtensionSettings">
   </ImportGroup>
@@ -135,10 +136,56 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="Dispatcher.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="RoomManager.cpp" />
+    <ClCompile Include="Transport.cpp" />
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Dispatcher.h" />
+    <ClInclude Include="Log.h" />
+    <ClInclude Include="RoomManager.h" />
+    <ClInclude Include="Transport.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\proto\envelope.proto" />
+    <None Include="..\proto\room.proto" />
+  </ItemGroup>
+  <!-- Protobuf: generate C++ from ..\proto\*.proto into $(IntDir)proto\ and compile it. -->
+  <PropertyGroup Label="Protobuf">
+    <ProtoSrcDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\proto'))</ProtoSrcDir>
+    <ProtoOutDir>$(MSBuildProjectDirectory)\$(IntDir)proto</ProtoOutDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProtoFile Include="$(ProtoSrcDir)\*.proto" />
+  </ItemGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(ProtoOutDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- C4251/C4275: protobuf DLL headers export classes with STL members. Benign with a matching CRT. -->
+      <DisableSpecificWarnings>4251;4275;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.targets" Condition="exists('$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.targets')" />
+  <PropertyGroup Label="Protobuf">
+    <ProtocExe>$(_ZVcpkgCurrentInstalledDir)tools\protobuf\protoc.exe</ProtocExe>
+  </PropertyGroup>
+  <!-- Runs protoc only for .proto files newer than their outputs. -->
+  <Target Name="ProtobufGenerate" BeforeTargets="ClCompile" DependsOnTargets="VcpkgInstallManifestDependencies" Condition="'@(ProtoFile)' != ''" Inputs="@(ProtoFile)" Outputs="@(ProtoFile->'$(ProtoOutDir)\%(Filename).pb.cc')">
+    <Error Condition="!Exists('$(ProtocExe)')" Text="protoc not found at $(ProtocExe). Check the vcpkg 'protobuf' port." />
+    <MakeDir Directories="$(ProtoOutDir)" />
+    <Exec Command="&quot;$(ProtocExe)&quot; --proto_path=&quot;$(ProtoSrcDir)&quot; --cpp_out=&quot;$(ProtoOutDir)&quot; @(ProtoFile->'&quot;%(FullPath)&quot;', ' ')" />
+  </Target>
+  <!-- Always adds the generated sources to the compile, even when generation was skipped. -->
+  <Target Name="ProtobufAddSources" BeforeTargets="ClCompile" AfterTargets="ProtobufGenerate" Condition="'@(ProtoFile)' != ''">
+    <ItemGroup>
+      <ClCompile Include="@(ProtoFile->'$(ProtoOutDir)\%(Filename).pb.cc')">
+        <WarningLevel>TurnOffAllWarnings</WarningLevel>
+        <SDLCheck>false</SDLCheck>
+      </ClCompile>
+    </ItemGroup>
+  </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
 </Project>

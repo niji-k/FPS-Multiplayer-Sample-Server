@@ -1,0 +1,82 @@
+// Packet envelope (task P2). Every ZeroMQ message carries exactly one Envelope.
+//
+// Frames:
+//   Client DEALER -> server ROUTER : [Envelope]                (DEALER sends one frame)
+//   Server ROUTER receives         : [routing id][Envelope]
+//   Server ROUTER -> client DEALER : [routing id][Envelope]    (DEALER receives one frame)
+//   Server PUB    -> client SUB    : [topic][Envelope]
+//     topic = "R" + room id as 8 lowercase hex digits, e.g. "R0000002a".
+//     Fixed width, so subscribing to one room never matches another by prefix.
+//     "R00000000" (room 0) is the global topic, e.g. lobby list updates.
+//
+// Rules:
+//   - The payload case is the message type ID (its field number).
+//   - req_* carries a request_id != 0 chosen by the client. The matching res_* echoes it.
+//   - *_push always has request_id = 0.
+//   - A request that fails at the envelope level gets an Envelope with the same
+//     request_id, error != ERROR_NONE, and no payload.
+//
+// Field-number ranges for payload (fixed so ids stay stable as tasks add messages):
+//   1-15     envelope header fields (not payload)
+//   16-99    system  (ping, errors, heartbeat)
+//   100-199  room    (P3)
+//   200-299  chat    (P4)
+//   300-399  match   (P5)
+//   400-499  gameplay (P6)
+//   500-599  ranking (P7)
+// Naming: spec name req_join_room -> message ReqJoinRoom, oneof field req_join_room.
+
+syntax = "proto3";
+
+package fps;
+
+import "room.proto";
+
+option csharp_namespace = "Fps.Protocol";
+option optimize_for = SPEED;
+
+// Envelope-level failures. Feature-specific results belong in each res_* message.
+enum ErrorCode {
+  ERROR_NONE = 0;
+  ERROR_MALFORMED = 1;     // Could not parse the Envelope.
+  ERROR_UNKNOWN_TYPE = 2;  // Empty or unsupported payload case.
+  ERROR_BAD_REQUEST = 3;   // Parsed, but request_id is 0 or the payload is invalid.
+  ERROR_INTERNAL = 4;      // Server-side failure.
+}
+
+message Envelope {
+  uint32 request_id = 1;  // 0 for pushes.
+  ErrorCode error = 2;    // ERROR_NONE on success.
+
+  oneof payload {
+    // System 16-99
+    ReqPing req_ping = 16;
+    ResPing res_ping = 17;
+
+    // Room 100-199 (room.proto)
+    ReqRoomList req_room_list = 100;
+    ResRoomList res_room_list = 101;
+    ReqCreateRoom req_create_room = 102;
+    ResCreateRoom res_create_room = 103;
+    ReqJoinRoom req_join_room = 104;
+    ResJoinRoom res_join_room = 105;
+    ReqLeaveRoom req_leave_room = 106;
+    ResLeaveRoom res_leave_room = 107;
+    ReqSetLobbyState req_set_lobby_state = 108;
+    ResSetLobbyState res_set_lobby_state = 109;
+    ResEnterRoomPush res_enter_room_push = 110;
+    ResLeaveRoomPush res_leave_room_push = 111;
+    ResLobbyStatePush res_lobby_state_push = 112;
+    ResRoomListPush res_room_list_push = 113;
+  }
+}
+
+// Round-trip check for the transport and the envelope. Also usable for latency.
+message ReqPing {
+  uint64 client_time_ms = 1;
+}
+
+message ResPing {
+  uint64 client_time_ms = 1;  // Echo of ReqPing.client_time_ms.
+  uint64 server_time_ms = 2;
+}

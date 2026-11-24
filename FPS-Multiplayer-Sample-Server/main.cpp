@@ -1,3 +1,8 @@
+#include "Dispatcher.h"
+#include "RoomManager.h"
+#include "Transport.h"
+#include "envelope.pb.h"
+
 #include <zmq.hpp>
 #include <zmq_addon.hpp>
 
@@ -30,24 +35,12 @@ namespace
         }
         return -1;
     }
-
-    std::string ToHex(const zmq::message_t& frame)
-    {
-        static const char digits[] = "0123456789abcdef";
-        const auto* bytes = static_cast<const unsigned char*>(frame.data());
-        std::string out;
-        out.reserve(frame.size() * 2);
-        for (size_t i = 0; i < frame.size(); ++i)
-        {
-            out += digits[bytes[i] >> 4];
-            out += digits[bytes[i] & 0x0F];
-        }
-        return out;
-    }
 }
 
 int main()
 {
+    GOOGLE_PROTOBUF_VERIFY_VERSION;
+
     zmq::context_t context{ 1 };
 
     // PUB: server -> clients pushes (e.g. res_enter_room_push, res_chat_push).
@@ -62,6 +55,8 @@ int main()
     // ROUTER: clients -> server requests (e.g. req_join_room, req_chat).
     // PUB sockets are send-only, so incoming messages need their own socket.
     zmq::socket_t router{ context, zmq::socket_type::router };
+    // Report unroutable replies (client gone) as errors instead of dropping them silently.
+    router.set(zmq::sockopt::router_mandatory, 1);
     const int routerPort = BindToFirstFreePort(router, pubPort + 1);
     if (routerPort < 0)
     {
@@ -73,16 +68,16 @@ int main()
               << "ROUTER bound on tcp://*:" << routerPort << '\n'
               << "Waiting for messages..." << std::endl;
 
+    fps::Transport transport{ router, publisher };
+    fps::RoomManager rooms{ transport };
+    fps::Dispatcher dispatcher{ transport, rooms };
+
     while (true)
     {
-        // A ROUTER prepends the sender's identity frame to every message.
+        // A ROUTER prepends the sender's routing id frame to every message.
         std::vector<zmq::message_t> frames;
         if (!zmq::recv_multipart(router, std::back_inserter(frames)))
             continue;
-
-        std::cout << "Received " << frames.size() << " frame(s) from client [" << ToHex(frames[0]) << "]:\n";
-        for (size_t i = 1; i < frames.size(); ++i)
-            std::cout << "  [" << i << "] (" << frames[i].size() << " bytes) " << frames[i].to_string() << '\n';
-        std::cout << std::flush;
+        dispatcher.OnMessage(frames);
     }
 }

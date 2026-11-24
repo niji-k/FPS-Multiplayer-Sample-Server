@@ -1,0 +1,140 @@
+// Room and lobby messages (task P3). Envelope field numbers 100-199 (see envelope.proto).
+//
+// Identity (PROVISIONAL, decision D2 open): a player is one client connection
+// (one DEALER routing id). The client sends a display name on create/join; there is
+// no authentication. The server assigns player_id (unique while the server runs).
+//
+// Lobby state: everyone enters a room as a spectator. A spectator may switch to
+// player by choosing a character. Only players count against max_players.
+//
+// Pushes:
+//   Room topic   (R + room id): ResEnterRoomPush, ResLeaveRoomPush, ResLobbyStatePush.
+//   Global topic (R00000000):   ResRoomListPush (the full list after any change).
+// The sender of a request also receives the push it caused, if subscribed.
+// Clients ignore pushes about their own player_id; the res_* already told them.
+
+syntax = "proto3";
+
+package fps;
+
+option csharp_namespace = "Fps.Protocol";
+option optimize_for = SPEED;
+
+// Result of a room request. ROOM_OK on success.
+enum RoomResult {
+  ROOM_OK = 0;
+  ROOM_NOT_FOUND = 1;           // room_id does not exist (or was removed).
+  ROOM_FULL = 2;                // The room has no space for another member.
+  ROOM_PLAYERS_FULL = 3;        // Cannot become a player: max_players reached.
+  ROOM_ALREADY_IN_ROOM = 4;     // Create/join while in a room. Leave first.
+  ROOM_NOT_IN_ROOM = 5;         // Leave/set-state while not in a room.
+  ROOM_INVALID_ROOM_NAME = 6;   // Empty or too long.
+  ROOM_INVALID_DISPLAY_NAME = 7;
+  ROOM_INVALID_MAX_PLAYERS = 8;
+  ROOM_INVALID_CHARACTER = 9;   // Player role needs character_id != 0.
+}
+
+enum PlayerRole {
+  ROLE_SPECTATOR = 0;
+  ROLE_PLAYER = 1;
+}
+
+message PlayerInfo {
+  uint32 player_id = 1;
+  string display_name = 2;
+  PlayerRole role = 3;
+  uint32 character_id = 4;  // 0 = none. Always 0 for spectators.
+}
+
+// One row of the lobby list.
+message RoomSummary {
+  uint32 room_id = 1;
+  string name = 2;
+  uint32 member_count = 3;  // Players + spectators.
+  uint32 player_count = 4;  // Members with ROLE_PLAYER.
+  uint32 max_players = 5;
+}
+
+// Full room state, sent to a client when it enters a room.
+message RoomInfo {
+  uint32 room_id = 1;
+  string name = 2;
+  uint32 max_players = 3;
+  repeated PlayerInfo players = 4;  // All members, in join order.
+}
+
+// --- Requests and replies ---
+
+message ReqRoomList {}
+
+message ResRoomList {
+  repeated RoomSummary rooms = 1;
+}
+
+message ReqCreateRoom {
+  string room_name = 1;
+  string display_name = 2;  // Provisional identity (D2).
+  uint32 max_players = 3;   // 0 = server default.
+}
+
+// On success the creator is in the room as a spectator.
+message ResCreateRoom {
+  RoomResult result = 1;
+  RoomInfo room = 2;          // Set when result == ROOM_OK.
+  uint32 your_player_id = 3;  // Set when result == ROOM_OK.
+}
+
+message ReqJoinRoom {
+  uint32 room_id = 1;
+  string display_name = 2;  // Provisional identity (D2).
+}
+
+// On success the joiner is in the room as a spectator.
+message ResJoinRoom {
+  RoomResult result = 1;
+  RoomInfo room = 2;          // Set when result == ROOM_OK.
+  uint32 your_player_id = 3;  // Set when result == ROOM_OK.
+}
+
+message ReqLeaveRoom {}
+
+message ResLeaveRoom {
+  RoomResult result = 1;
+}
+
+// Spectate (role = ROLE_SPECTATOR, character_id ignored) or play with a character.
+// Calling it again as a player changes the character.
+message ReqSetLobbyState {
+  PlayerRole role = 1;
+  uint32 character_id = 2;
+}
+
+message ResSetLobbyState {
+  RoomResult result = 1;
+  PlayerInfo you = 2;  // Your state after the request (unchanged on failure).
+}
+
+// --- Pushes ---
+
+// Room topic: a player entered the room.
+message ResEnterRoomPush {
+  uint32 room_id = 1;
+  PlayerInfo player = 2;
+}
+
+// Room topic: a player left the room.
+message ResLeaveRoomPush {
+  uint32 room_id = 1;
+  uint32 player_id = 2;
+}
+
+// Room topic: a member changed role or character.
+message ResLobbyStatePush {
+  uint32 room_id = 1;
+  PlayerInfo player = 2;
+}
+
+// Global topic: the full lobby list after a room was created, removed, or changed counts.
+message ResRoomListPush {
+  repeated RoomSummary rooms = 1;
+}

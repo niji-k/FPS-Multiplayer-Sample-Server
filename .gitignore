@@ -43,3 +43,6 @@ vcpkg_installed/
 *.pdb
 *.idb
 *.ilk
+# Build output and intermediates (repo root and project level), incl. generated *.pb.cc/*.pb.h
+[Xx]64/
+CLAUDE.md
