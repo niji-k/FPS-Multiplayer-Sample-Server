@@ -17,6 +17,8 @@ syntax = "proto3";
 
 package fps;
 
+import "chat.proto";
+
 option csharp_namespace = "Fps.Protocol";
 option optimize_for = SPEED;
 
@@ -94,6 +96,7 @@ message ResJoinRoom {
   RoomResult result = 1;
   RoomInfo room = 2;          // Set when result == ROOM_OK.
   uint32 your_player_id = 3;  // Set when result == ROOM_OK.
+  repeated ChatMessage recent_chat = 4;  // Last messages of the room (max 20), oldest first.
 }
 
 message ReqLeaveRoom {}

@@ -46,3 +46,11 @@ vcpkg_installed/
 # Build output and intermediates (repo root and project level), incl. generated *.pb.cc/*.pb.h
 [Xx]64/
 CLAUDE.md
+
+# Test client build output (tools/testclient/build.bat). Most are also covered by the patterns above.
+tools/testclient/*.exe
+tools/testclient/*.obj
+tools/testclient/*.pdb
+tools/testclient/*.ilk
+tools/testclient/*.dll
+tools/testclient/*.log

@@ -1,0 +1,53 @@
+// Chat messages (task P4). Envelope field numbers 200-299 (see envelope.proto).
+//
+// Flow: ReqChat -> ResChat to the sender, and ResChatPush on the room topic to every
+// member, including the sender. Clients show messages from the push (dedup by seq);
+// ResChat reports errors and is a fallback if the push was missed.
+//
+// Rules (server-enforced, decision A4):
+//   - Only room members (players and spectators) can chat.
+//   - Control characters (< 0x20 and 0x7F) become spaces; leading/trailing spaces are
+//     trimmed. The result must be 1-200 UTF-8 bytes.
+//   - At most 5 messages per 5 seconds per player (sliding window).
+//     Only accepted messages count; the window is kept across leave/rejoin.
+//   - The server keeps the last 20 messages per room. ResJoinRoom.recent_chat carries
+//     them (oldest first). History is dropped when the room is removed.
+//   - The server sends no system chat lines; clients show join/leave from room pushes.
+
+syntax = "proto3";
+
+package fps;
+
+option csharp_namespace = "Fps.Protocol";
+option optimize_for = SPEED;
+
+enum ChatResult {
+  CHAT_OK = 0;
+  CHAT_NOT_IN_ROOM = 1;
+  CHAT_EMPTY = 2;         // Empty or whitespace-only after sanitizing.
+  CHAT_TOO_LONG = 3;      // More than 200 UTF-8 bytes after trimming.
+  CHAT_RATE_LIMITED = 4;  // More than 5 messages in 5 seconds.
+}
+
+message ChatMessage {
+  uint32 seq = 1;           // Per room, from 1, increasing.
+  uint32 player_id = 2;
+  string display_name = 3;  // Copied at send time, so history survives the sender leaving.
+  string text = 4;          // Sanitized text as stored.
+  int64 sent_at_ms = 5;     // Server clock, Unix ms.
+}
+
+message ReqChat {
+  string text = 1;
+}
+
+message ResChat {
+  ChatResult result = 1;
+  ChatMessage message = 2;  // Set when result == CHAT_OK.
+}
+
+// Room topic: a member sent a message. Sent to everyone, including the sender.
+message ResChatPush {
+  uint32 room_id = 1;
+  ChatMessage message = 2;
+}

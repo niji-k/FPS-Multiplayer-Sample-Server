@@ -30,6 +30,7 @@ syntax = "proto3";
 
 package fps;
 
+import "chat.proto";
 import "room.proto";
 
 option csharp_namespace = "Fps.Protocol";
@@ -68,6 +69,11 @@ message Envelope {
     ResLeaveRoomPush res_leave_room_push = 111;
     ResLobbyStatePush res_lobby_state_push = 112;
     ResRoomListPush res_room_list_push = 113;
+
+    // Chat 200-299 (chat.proto)
+    ReqChat req_chat = 200;
+    ResChat res_chat = 201;
+    ResChatPush res_chat_push = 202;
   }
 }
 

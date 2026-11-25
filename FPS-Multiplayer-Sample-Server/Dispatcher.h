@@ -6,6 +6,7 @@
 //   wrong frame count or unparsable bytes -> ERROR_MALFORMED   (request_id 0 if unparsable)
 //   empty, unknown, or server-only case   -> ERROR_UNKNOWN_TYPE
 //   request_id == 0 on a request          -> ERROR_BAD_REQUEST
+// Every message refreshes the sender's last-seen time (S9, RoomManager::Touch).
 
 #include <zmq.hpp>
 

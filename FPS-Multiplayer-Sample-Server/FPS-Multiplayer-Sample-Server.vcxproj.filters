@@ -15,6 +15,12 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="Chat.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Config.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Dispatcher.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -29,6 +35,15 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Chat.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Clock.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Config.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="Dispatcher.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -46,11 +61,17 @@
     <Filter Include="Proto">
       <UniqueIdentifier>{6B1F3C2A-5E0D-4A8B-9C47-2D8E1F0A3B51}</UniqueIdentifier>
     </Filter>
+    <None Include="..\proto\chat.proto">
+      <Filter>Proto</Filter>
+    </None>
     <None Include="..\proto\envelope.proto">
       <Filter>Proto</Filter>
     </None>
     <None Include="..\proto\room.proto">
       <Filter>Proto</Filter>
     </None>
+    <CopyFileToFolders Include="..\config\server.cfg">
+      <Filter>Resource Files</Filter>
+    </CopyFileToFolders>
   </ItemGroup>
 </Project>

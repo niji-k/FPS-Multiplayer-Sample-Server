@@ -136,20 +136,32 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="Chat.cpp" />
+    <ClCompile Include="Config.cpp" />
     <ClCompile Include="Dispatcher.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="RoomManager.cpp" />
     <ClCompile Include="Transport.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Chat.h" />
+    <ClInclude Include="Clock.h" />
+    <ClInclude Include="Config.h" />
     <ClInclude Include="Dispatcher.h" />
     <ClInclude Include="Log.h" />
     <ClInclude Include="RoomManager.h" />
     <ClInclude Include="Transport.h" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="..\proto\chat.proto" />
     <None Include="..\proto\envelope.proto" />
     <None Include="..\proto\room.proto" />
+  </ItemGroup>
+  <!-- Server settings (S12): copied next to the exe ($(OutDir)), where the server looks for server.cfg. -->
+  <ItemGroup>
+    <CopyFileToFolders Include="..\config\server.cfg">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+    </CopyFileToFolders>
   </ItemGroup>
   <!-- Protobuf: generate C++ from ..\proto\*.proto into $(IntDir)proto\ and compile it. -->
   <PropertyGroup Label="Protobuf">

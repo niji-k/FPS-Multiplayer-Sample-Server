@@ -1,8 +1,11 @@
 #include "RoomManager.h"
 
+#include "Clock.h"
 #include "Log.h"
 #include "Transport.h"
 #include "envelope.pb.h"
+
+#include <vector>
 
 namespace fps
 {
@@ -43,8 +46,8 @@ namespace fps
 
     // --- RoomManager ---
 
-    RoomManager::RoomManager(Transport& transport)
-        : transport_(transport)
+    RoomManager::RoomManager(Transport& transport, const ChatConfig& chatConfig)
+        : transport_(transport), chatConfig_(chatConfig)
     {
     }
 
@@ -109,6 +112,31 @@ namespace fps
         {
             Log() << "room " << room.id << " removed (empty)";
             rooms_.erase(it);
+        }
+    }
+
+    void RoomManager::Touch(const std::string& routingId, std::int64_t nowMs)
+    {
+        sessions_[routingId].lastSeenMs = nowMs;
+    }
+
+    void RoomManager::RemoveIdleSessions(std::int64_t nowMs)
+    {
+        std::vector<std::string> idle;
+        for (const auto& entry : sessions_)
+            if (nowMs - entry.second.lastSeenMs > kSessionTimeoutMs)
+                idle.push_back(entry.first);
+
+        for (const std::string& routingId : idle)
+        {
+            Session& session = sessions_[routingId];
+            Log() << "session [" << HexId(routingId) << "] timed out (player " << session.playerId << ")";
+            if (session.roomId != 0)
+            {
+                RemoveMember(session);
+                PushRoomList();
+            }
+            sessions_.erase(routingId);
         }
     }
 
@@ -190,6 +218,8 @@ namespace fps
             res->set_result(ROOM_OK);
             FillRoomInfo(room, res->mutable_room());
             res->set_your_player_id(session.playerId);
+            for (const ChatMessage& message : room.chatHistory)
+                *res->add_recent_chat() = message;
             Log() << "player " << session.playerId << " joined room " << room.id;
 
             transport_.Reply(routingId, reply);
@@ -274,5 +304,52 @@ namespace fps
 
         if (room.PlayerCount() != playersBefore)
             PushRoomList();
+    }
+
+    void RoomManager::OnChat(const std::string& routingId, std::uint32_t requestId, const ReqChat& req, std::int64_t nowMs)
+    {
+        Session& session = SessionFor(routingId);
+        Envelope reply = MakeReply(requestId);
+        ResChat* res = reply.mutable_res_chat();
+
+        auto it = rooms_.find(session.roomId);
+        const int index = it == rooms_.end() ? -1 : it->second.IndexOf(session.playerId);
+        std::string text;
+        if (index < 0)
+            res->set_result(CHAT_NOT_IN_ROOM);
+        else
+            res->set_result(chat::Sanitize(req.text(), &text));
+        // Only valid messages count against the rate limit.
+        if (res->result() == CHAT_OK && !session.chatLimiter.TryAcquire(nowMs, chatConfig_.rateLimitCount, chatConfig_.rateLimitWindowMs))
+            res->set_result(CHAT_RATE_LIMITED);
+
+        if (res->result() != CHAT_OK)
+        {
+            Log() << "chat from player " << session.playerId << " rejected (" << ChatResult_Name(res->result()) << ")";
+            transport_.Reply(routingId, reply);
+            return;
+        }
+
+        Room& room = it->second;
+        ChatMessage* message = res->mutable_message();
+        message->set_seq(room.nextChatSeq++);
+        message->set_player_id(session.playerId);
+        message->set_display_name(room.members[index].display_name());
+        message->set_text(text);
+        message->set_sent_at_ms(WallClockMs());
+
+        room.chatHistory.push_back(*message);
+        while (room.chatHistory.size() > chatConfig_.historySize)
+            room.chatHistory.pop_front();
+
+        transport_.Reply(routingId, reply);
+
+        Envelope push;
+        ResChatPush* chatPush = push.mutable_res_chat_push();
+        chatPush->set_room_id(room.id);
+        *chatPush->mutable_message() = *message;
+        transport_.Publish(room.id, push);
+        Log() << "chat in room " << room.id << " #" << message->seq() << " from player " << session.playerId
+              << " (" << message->text().size() << " bytes)";
     }
 }

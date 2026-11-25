@@ -1,24 +1,17 @@
 #include "Dispatcher.h"
 
+#include "Clock.h"
 #include "Log.h"
 #include "RoomManager.h"
 #include "Transport.h"
 #include "envelope.pb.h"
 
-#include <chrono>
 #include <string>
 
 namespace fps
 {
     namespace
     {
-        std::uint64_t NowMs()
-        {
-            using namespace std::chrono;
-            return static_cast<std::uint64_t>(
-                duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
-        }
-
         void ReplyError(Transport& transport, const std::string& routingId, std::uint32_t requestId, ErrorCode error)
         {
             Envelope reply;
@@ -38,6 +31,9 @@ namespace fps
         if (frames.empty())
             return;
         const std::string routingId = frames[0].to_string();
+        const std::int64_t nowMs = SteadyMs();
+        // Any message, even a malformed one, shows the client is alive (S9).
+        rooms_.Touch(routingId, nowMs);
 
         // Clients use DEALER, so exactly one payload frame follows the routing id.
         Envelope envelope;
@@ -61,6 +57,7 @@ namespace fps
         case Envelope::kReqJoinRoom:
         case Envelope::kReqLeaveRoom:
         case Envelope::kReqSetLobbyState:
+        case Envelope::kReqChat:
             break;
         default:
             Log() << "unknown type " << static_cast<int>(type) << " from [" << HexId(routingId) << "]";
@@ -83,7 +80,7 @@ namespace fps
             reply.set_request_id(requestId);
             ResPing* res = reply.mutable_res_ping();
             res->set_client_time_ms(envelope.req_ping().client_time_ms());
-            res->set_server_time_ms(NowMs());
+            res->set_server_time_ms(static_cast<std::uint64_t>(WallClockMs()));
             transport_.Reply(routingId, reply);
             break;
         }
@@ -101,6 +98,9 @@ namespace fps
             break;
         case Envelope::kReqSetLobbyState:
             rooms_.OnSetLobbyState(routingId, requestId, envelope.req_set_lobby_state());
+            break;
+        case Envelope::kReqChat:
+            rooms_.OnChat(routingId, requestId, envelope.req_chat(), nowMs);
             break;
         default:
             break; // Filtered above.
