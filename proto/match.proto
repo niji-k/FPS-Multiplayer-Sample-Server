@@ -1,0 +1,50 @@
+// Match loop messages (task P5, decisions A13 and A16). Envelope field numbers 300-399.
+//
+// Every room runs its own loop from creation, even with no players:
+//   STARTING -> ONGOING -> FINISHED -> STARTING -> ...
+// Durations come from server.cfg (match.starting_ms, match.ongoing_ms, match.finished_ms).
+//   STARTING: no characters. Kills/deaths reset when it begins. Role/character changes apply at once.
+//   ONGOING:  players spawn. A player with a live character who changes role or character
+//             gets a pending change, applied when the character dies (or when ONGOING ends).
+//   FINISHED: characters despawn; results list every member who spawned this match.
+//
+// ResMatchStatePush goes to the room topic on every phase change. ResCreateRoom and
+// ResJoinRoom carry the current MatchState, so a client never has to wait for a push.
+
+syntax = "proto3";
+
+package fps;
+
+option csharp_namespace = "Fps.Protocol";
+option optimize_for = SPEED;
+
+enum MatchPhase {
+  PHASE_UNSPECIFIED = 0;
+  PHASE_STARTING = 1;
+  PHASE_ONGOING = 2;
+  PHASE_FINISHED = 3;
+}
+
+message MatchResultEntry {
+  uint32 player_id = 1;
+  string display_name = 2;
+  uint32 character_id = 3;  // Character at the end of ONGOING (0 if the member was a spectator then).
+  uint32 kills = 4;
+  uint32 deaths = 5;
+  int32 score = 6;          // Reserved for scores (U3): not used yet, always 0.
+  uint32 rank = 7;          // Reserved for rankings (U3): not used yet, always 0.
+}
+
+message MatchState {
+  MatchPhase phase = 1;
+  uint32 remaining_ms = 2;                // Time left in this phase when sent.
+  reserved 3;                             // Was match_number (removed by the user, 2026-11-26).
+  reserved "match_number";
+  repeated MatchResultEntry results = 4;  // FINISHED only. Sorted: kills desc, deaths asc, player_id asc.
+}
+
+// Room topic: the phase changed.
+message ResMatchStatePush {
+  uint32 room_id = 1;
+  MatchState state = 2;
+}

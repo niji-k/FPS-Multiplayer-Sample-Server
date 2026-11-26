@@ -1,0 +1,134 @@
+// Gameplay messages (task P6, decisions A12, A14 and A16). Envelope field numbers 400-499.
+//
+// Authority (A12):
+//   Movement is client-authoritative: each client simulates its own character and sends
+//   ReqMove. The server only sanity-checks poses (finite, inside the map bounds, no
+//   implausible jump since the last accepted pose); a bad pose is ignored.
+//   Combat is server-authoritative: the server owns spawns, bullets (moved every tick,
+//   collided with map boxes and player capsules), HP, ammo, fire rate, reload, deaths.
+//
+// Units: meters, seconds, degrees. Y is up. Positions are feet positions.
+// Rotations follow Unity: yaw about +Y (0 = facing +Z, 90 = facing +X),
+// pitch about the local X axis (positive = looking down).
+// Player collision shape: capsule radius 0.4, height 1.8 above the feet; eye height 1.6.
+//
+// ReqMove, ReqFire and ReqReload are fire-and-forget: request_id may be 0, the server
+// never replies, and invalid ones are dropped. They are ignored unless the match is
+// ONGOING and the sender has a live character.
+//
+// Pushes on the room topic during ONGOING:
+//   ResSpawnPush    a character spawned (the owner teleports its own character there)
+//   ResSnapshotPush living players, at game.snapshot_hz
+//   ResBulletPush   a bullet was fired (clients move it locally with the given velocity)
+//   ResHitPush      a bullet ended: hit a player, hit the map, or expired
+//   ResDeathPush    a character died (shot, or fell below the map's kill height)
+
+syntax = "proto3";
+
+package fps;
+
+option csharp_namespace = "Fps.Protocol";
+option optimize_for = SPEED;
+
+message Vec3 {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+}
+
+// One character's stats (server.cfg character.<id>.*).
+message CharacterDef {
+  uint32 character_id = 1;   // 1-3.
+  string name = 2;
+  int32 max_hp = 3;
+  float move_speed = 4;      // m/s. Also used by the server's movement sanity check.
+  int32 magazine = 5;
+  uint32 fire_interval_ms = 6;
+  uint32 reload_ms = 7;
+  int32 damage = 8;          // Per bullet hit.
+}
+
+// Gameplay tuning, sent in ResCreateRoom and ResJoinRoom.
+message GameConfig {
+  repeated CharacterDef characters = 1;  // Ordered by character_id.
+  float bullet_speed = 2;                // m/s. Bullets fly straight, no gravity.
+  uint32 bullet_lifetime_ms = 3;
+  float bullet_radius = 4;
+  uint32 respawn_ms = 5;
+}
+
+message PlayerState {
+  uint32 player_id = 1;
+  uint32 character_id = 2;
+  bool alive = 3;
+  Vec3 position = 4;  // Feet.
+  float yaw = 5;
+  float pitch = 6;
+  Vec3 velocity = 7;
+  int32 hp = 8;
+  int32 ammo = 9;
+  bool reloading = 10;
+}
+
+// --- Client -> server (fire-and-forget, request_id may be 0, no reply) ---
+
+// About 20 Hz while alive. seq increases per message; older or repeated seq is ignored
+// (the server resets its seq memory on each spawn, so restarting from 1 after a spawn is fine).
+message ReqMove {
+  Vec3 position = 1;
+  float yaw = 2;
+  float pitch = 3;
+  Vec3 velocity = 4;
+  uint32 seq = 5;
+}
+
+// origin = the eye position (feet + 1.6 m); the server drops shots whose origin is more
+// than 1.5 m from its own eye position for this player. direction need not be normalized.
+// Ignored while reloading or before the fire interval has passed. With 0 ammo it starts a reload.
+message ReqFire {
+  Vec3 origin = 1;
+  Vec3 direction = 2;
+  uint32 shot_seq = 3;  // Client counter, echoed in ResBulletPush so the shooter can match its shot.
+}
+
+// Starts a reload unless already reloading or the magazine is full.
+message ReqReload {}
+
+// --- Server -> room topic ---
+
+// ONGOING only, living players only.
+message ResSnapshotPush {
+  uint32 room_id = 1;
+  uint32 tick = 2;  // Room tick counter (game.tick_hz).
+  repeated PlayerState players = 3;
+}
+
+message ResSpawnPush {
+  uint32 room_id = 1;
+  PlayerState player = 2;
+}
+
+message ResBulletPush {
+  uint32 room_id = 1;
+  uint32 bullet_id = 2;  // Per room, from 1.
+  uint32 owner_id = 3;
+  Vec3 origin = 4;
+  Vec3 velocity = 5;     // direction * bullet_speed.
+  uint32 shot_seq = 6;
+}
+
+message ResHitPush {
+  uint32 room_id = 1;
+  uint32 bullet_id = 2;
+  uint32 victim_id = 3;  // 0 = hit the map or expired.
+  Vec3 point = 4;        // Bullet centre when it stopped.
+  int32 damage = 5;      // 0 when victim_id is 0.
+  int32 hp_after = 6;    // Victim HP after the hit (0 = died); 0 when victim_id is 0.
+}
+
+message ResDeathPush {
+  uint32 room_id = 1;
+  uint32 victim_id = 2;
+  uint32 killer_id = 3;      // 0 = fell below the kill height.
+  uint32 respawn_in_ms = 4;  // 0 if the victim will not respawn (became a spectator).
+}

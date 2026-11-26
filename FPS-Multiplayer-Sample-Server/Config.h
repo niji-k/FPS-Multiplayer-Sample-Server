@@ -1,15 +1,18 @@
 #pragma once
 
-// Server settings from server.cfg (task S12, decisions A4 amendment and A9).
+// Server settings from server.cfg (task S12, decisions A4 amendment and A9; match and
+// gameplay settings: tasks S6/S7, decisions A13 and A14).
 // Read once at startup; no reload.
 //
 // Format: one `key = value` per line. `#` starts a comment (whole line or after a
 // value). Blank lines are ignored. Spaces around keys and values are trimmed.
 // Unknown keys, lines without '=', and bad values are reported as warnings; a bad
 // value keeps its default. A later line for the same key wins.
+// Value kinds: integer (digits only), number (digits with an optional '.'), text.
 //
 // This file and Config.cpp use only the standard library, so the test client can
 // compile them to unit-check the parser.
+// Names avoid the protobuf types in namespace fps (GameConfig, CharacterDef, ...).
 
 #include <cstdint>
 #include <istream>
@@ -25,9 +28,56 @@ namespace fps
         std::uint32_t historySize = 20;        // chat.history_size         (0-1000; 0 = no history)
     };
 
+    // Match loop phase durations (A13).
+    struct MatchConfig
+    {
+        std::int64_t startingMs = 15000;  // match.starting_ms (100-3600000)
+        std::int64_t ongoingMs = 180000;  // match.ongoing_ms  (100-3600000)
+        std::int64_t finishedMs = 10000;  // match.finished_ms (100-3600000)
+    };
+
+    // One character's stats (A14). Keys: character.<id>.<field>, ids 1..kCharacterCount.
+    struct CharacterConfig
+    {
+        std::string name;               // name             (text, 1-16 bytes)
+        std::int32_t maxHp = 100;       // max_hp           (1-100000)
+        double moveSpeed = 5.0;         // move_speed       (0.1-100 m/s)
+        std::int32_t magazine = 12;     // magazine         (1-1000)
+        std::int64_t fireIntervalMs = 250; // fire_interval_ms (1-60000)
+        std::int64_t reloadMs = 1500;   // reload_ms        (0-60000)
+        std::int32_t damage = 20;       // damage           (0-100000)
+    };
+
+    constexpr std::uint32_t kCharacterCount = 3;
+
+    // Gameplay tuning (A14).
+    struct GameplayConfig
+    {
+        double bulletSpeed = 25.0;           // game.bullet_speed       (0.1-1000 m/s)
+        std::int64_t bulletLifetimeMs = 3000; // game.bullet_lifetime_ms (1-60000)
+        double bulletRadius = 0.1;           // game.bullet_radius      (0.001-5 m)
+        std::int64_t respawnMs = 3000;       // game.respawn_ms         (0-60000)
+        std::uint32_t tickHz = 30;           // game.tick_hz            (1-240)
+        std::uint32_t snapshotHz = 20;       // game.snapshot_hz        (1-240; at most one per tick)
+        std::string mapFile = "arena.map";   // game.map_file           (text; relative = next to the config file, else next to the exe)
+        CharacterConfig characters[kCharacterCount] = {
+            { "Capsule", 100, 5.0, 12, 250, 1500, 20 },
+            { "Cube", 150, 4.0, 6, 500, 2000, 35 },
+            { "Cone", 75, 6.0, 20, 120, 1800, 10 },
+        };
+
+        // Null for an unknown id. Ids are 1..kCharacterCount.
+        const CharacterConfig* Character(std::uint32_t id) const
+        {
+            return id >= 1 && id <= kCharacterCount ? &characters[id - 1] : nullptr;
+        }
+    };
+
     struct ServerConfig
     {
         ChatConfig chat;
+        MatchConfig match;
+        GameplayConfig game;
     };
 
     // Applies the settings in `in` on top of *config. Problems are appended to

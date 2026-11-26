@@ -1,0 +1,55 @@
+# Arena map (task M1, decision A15). The server repo owns this file; the build copies it
+# next to the exe, and the client syncs it (Tools/SyncMap.ps1) and builds the level from it.
+#
+# Text, meters, Y up (Unity axes: yaw 0 faces +Z, yaw 90 faces +X). '#' starts a comment.
+#   bounds  minx miny minz  maxx maxy maxz          poses outside are rejected; miny is the kill height
+#   box     cx cy cz  sx sy sz  yaw_deg pitch_deg   solid box: centre, full size, rotation = yaw about Y,
+#                                                   then pitch about the box's local X (negative = local +Z end up)
+#   spawn   x y z  yaw_deg                          feet position
+#
+# Layout: 40 x 40 m floor (top at y = 0) inside 4 m outer walls, a raised centre platform
+# (top 3 m) with ramps north and south, two corner platforms (top 2 m, NE and SW) with one
+# ramp each, and four low cover walls. Ramps are 20-25 degrees (CharacterController climbs
+# up to 45). No textures, no props.
+
+bounds  -20 -10 -20   20 30 20
+
+# Floor
+box      0.000 -0.500   0.000   40.0  1.0 40.0      0   0.00
+
+# Outer walls (inner faces at +-19)
+box     19.500  2.000   0.000    1.0  4.0 40.0      0   0.00
+box    -19.500  2.000   0.000    1.0  4.0 40.0      0   0.00
+box      0.000  2.000  19.500   38.0  4.0  1.0      0   0.00
+box      0.000  2.000 -19.500   38.0  4.0  1.0      0   0.00
+
+# Centre platform (top y = 3) and its ramps (25 degrees)
+box      0.000  1.500   0.000    6.0  3.0  6.0      0   0.00
+box      0.000  1.319  -6.132    3.0  0.4  7.099    0 -25.00   # south ramp, rises toward +Z
+box      0.000  1.319   6.132    3.0  0.4  7.099  180 -25.00   # north ramp, rises toward -Z
+
+# Corner platforms (top y = 2) and their ramps (20 degrees)
+box     13.000  1.000  13.000    8.0  2.0  8.0      0   0.00   # NE platform
+box      6.321  0.812  13.000    3.0  0.4  5.848   90 -20.00   # NE ramp, rises toward +X
+box    -13.000  1.000 -13.000    8.0  2.0  8.0      0   0.00   # SW platform
+box     -6.321  0.812 -13.000    3.0  0.4  5.848  -90 -20.00   # SW ramp, rises toward -X
+
+# Cover walls (2.5 m high)
+box     -7.000  1.250   4.000    0.5  2.5  6.0      0   0.00
+box      7.000  1.250  -4.000    0.5  2.5  6.0      0   0.00
+box    -10.000  1.250  10.000    6.0  2.5  0.5      0   0.00
+box     10.000  1.250 -10.000    6.0  2.5  0.5      0   0.00
+box     12.000  1.250   3.000    0.5  2.5  4.0     30   0.00   # angled
+box    -12.000  1.250  -3.000    0.5  2.5  4.0     30   0.00   # angled
+
+# Spawns (feet 5 cm above the surface), facing roughly toward the centre
+spawn  -16.0  0.05  16.0    135
+spawn   16.0  0.05 -16.0    315
+spawn    0.0  0.05  16.0    180
+spawn    0.0  0.05 -16.0      0
+spawn   16.0  0.05   2.0    270
+spawn  -16.0  0.05  -2.0     90
+spawn   16.0  0.05  -7.0    270
+spawn  -16.0  0.05   7.0     90
+spawn   13.0  2.05  13.0    225
+spawn  -13.0  2.05 -13.0     45

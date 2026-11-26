@@ -136,30 +136,45 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="Bullets.cpp" />
     <ClCompile Include="Chat.cpp" />
+    <ClCompile Include="Collision.cpp" />
     <ClCompile Include="Config.cpp" />
     <ClCompile Include="Dispatcher.cpp" />
+    <ClCompile Include="Game.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="Map.cpp" />
     <ClCompile Include="RoomManager.cpp" />
     <ClCompile Include="Transport.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Bullets.h" />
     <ClInclude Include="Chat.h" />
     <ClInclude Include="Clock.h" />
+    <ClInclude Include="Collision.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Dispatcher.h" />
+    <ClInclude Include="Game.h" />
+    <ClInclude Include="Geometry.h" />
     <ClInclude Include="Log.h" />
+    <ClInclude Include="Map.h" />
+    <ClInclude Include="Room.h" />
     <ClInclude Include="RoomManager.h" />
     <ClInclude Include="Transport.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\proto\chat.proto" />
     <None Include="..\proto\envelope.proto" />
+    <None Include="..\proto\gameplay.proto" />
+    <None Include="..\proto\match.proto" />
     <None Include="..\proto\room.proto" />
   </ItemGroup>
-  <!-- Server settings (S12): copied next to the exe ($(OutDir)), where the server looks for server.cfg. -->
+  <!-- Server settings (S12) and the map (M1): copied next to the exe ($(OutDir)), where the server looks for them. -->
   <ItemGroup>
     <CopyFileToFolders Include="..\config\server.cfg">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="..\config\arena.map">
       <DestinationFolders>$(OutDir)</DestinationFolders>
     </CopyFileToFolders>
   </ItemGroup>

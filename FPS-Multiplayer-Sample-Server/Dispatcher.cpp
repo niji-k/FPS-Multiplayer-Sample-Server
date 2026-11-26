@@ -58,11 +58,30 @@ namespace fps
         case Envelope::kReqLeaveRoom:
         case Envelope::kReqSetLobbyState:
         case Envelope::kReqChat:
+        case Envelope::kReqMove:
+        case Envelope::kReqFire:
+        case Envelope::kReqReload:
             break;
         default:
             Log() << "unknown type " << static_cast<int>(type) << " from [" << HexId(routingId) << "]";
             ReplyError(transport_, routingId, requestId, ERROR_UNKNOWN_TYPE);
             return;
+        }
+
+        // Gameplay input is fire-and-forget (A16): any request_id, never a reply.
+        switch (type)
+        {
+        case Envelope::kReqMove:
+            rooms_.OnMove(routingId, envelope.req_move(), nowMs);
+            return;
+        case Envelope::kReqFire:
+            rooms_.OnFire(routingId, envelope.req_fire(), nowMs);
+            return;
+        case Envelope::kReqReload:
+            rooms_.OnReload(routingId, nowMs);
+            return;
+        default:
+            break;
         }
 
         if (requestId == 0)

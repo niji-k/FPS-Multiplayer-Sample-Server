@@ -5,7 +5,10 @@
 // no authentication. The server assigns player_id (unique while the server runs).
 //
 // Lobby state: everyone enters a room as a spectator. A spectator may switch to
-// player by choosing a character. Only players count against max_players.
+// player by choosing a character (1-3, see GameConfig.characters). Only players count
+// against max_players. During ONGOING, a player with a live character who changes role
+// or character gets a pending change instead, applied when the character dies or when
+// ONGOING ends (match.proto, A13). The pending state is shown in PlayerInfo.
 //
 // Pushes:
 //   Room topic   (R + room id): ResEnterRoomPush, ResLeaveRoomPush, ResLobbyStatePush.
@@ -18,6 +21,8 @@ syntax = "proto3";
 package fps;
 
 import "chat.proto";
+import "gameplay.proto";
+import "match.proto";
 
 option csharp_namespace = "Fps.Protocol";
 option optimize_for = SPEED;
@@ -33,7 +38,7 @@ enum RoomResult {
   ROOM_INVALID_ROOM_NAME = 6;   // Empty or too long.
   ROOM_INVALID_DISPLAY_NAME = 7;
   ROOM_INVALID_MAX_PLAYERS = 8;
-  ROOM_INVALID_CHARACTER = 9;   // Player role needs character_id != 0.
+  ROOM_INVALID_CHARACTER = 9;   // Player role needs a known character_id (1-3), or the role is unknown.
 }
 
 enum PlayerRole {
@@ -46,6 +51,11 @@ message PlayerInfo {
   string display_name = 2;
   PlayerRole role = 3;
   uint32 character_id = 4;  // 0 = none. Always 0 for spectators.
+  // A change requested while the character was alive (ONGOING only), applied on death
+  // or when ONGOING ends. pending_character_id is 0 when pending_role is ROLE_SPECTATOR.
+  bool has_pending_change = 5;
+  PlayerRole pending_role = 6;
+  uint32 pending_character_id = 7;
 }
 
 // One row of the lobby list.
@@ -84,6 +94,8 @@ message ResCreateRoom {
   RoomResult result = 1;
   RoomInfo room = 2;          // Set when result == ROOM_OK.
   uint32 your_player_id = 3;  // Set when result == ROOM_OK.
+  MatchState match = 4;       // Set when result == ROOM_OK. The new room starts in STARTING.
+  GameConfig game = 5;        // Set when result == ROOM_OK.
 }
 
 message ReqJoinRoom {
@@ -96,7 +108,9 @@ message ResJoinRoom {
   RoomResult result = 1;
   RoomInfo room = 2;          // Set when result == ROOM_OK.
   uint32 your_player_id = 3;  // Set when result == ROOM_OK.
-  repeated ChatMessage recent_chat = 4;  // Last messages of the room (max 20), oldest first.
+  repeated ChatMessage recent_chat = 4;  // Last messages of the room (chat.history_size), oldest first.
+  MatchState match = 5;       // Set when result == ROOM_OK. Living players arrive with the next snapshot.
+  GameConfig game = 6;        // Set when result == ROOM_OK.
 }
 
 message ReqLeaveRoom {}
@@ -106,7 +120,9 @@ message ResLeaveRoom {
 }
 
 // Spectate (role = ROLE_SPECTATOR, character_id ignored) or play with a character.
-// Calling it again as a player changes the character.
+// Calling it again as a player changes the character. While the sender's character is
+// alive (ONGOING) the change is stored as pending (see PlayerInfo); max_players is
+// checked now, and a pending player -> spectator keeps its slot until applied.
 message ReqSetLobbyState {
   PlayerRole role = 1;
   uint32 character_id = 2;
@@ -131,7 +147,7 @@ message ResLeaveRoomPush {
   uint32 player_id = 2;
 }
 
-// Room topic: a member changed role or character.
+// Room topic: a member changed role or character, or got/lost a pending change.
 message ResLobbyStatePush {
   uint32 room_id = 1;
   PlayerInfo player = 2;

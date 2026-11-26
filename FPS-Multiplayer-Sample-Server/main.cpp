@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "Dispatcher.h"
 #include "Log.h"
+#include "Map.h"
 #include "RoomManager.h"
 #include "Transport.h"
 #include "envelope.pb.h"
@@ -18,6 +19,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <iterator>
 #include <iostream>
@@ -29,9 +31,10 @@ namespace
     constexpr int kPortRangeBegin = 10000;
     constexpr int kPortRangeEnd   = 19999; // inclusive
 
-    // The loop wakes at least this often to remove idle sessions (S9).
-    constexpr std::chrono::milliseconds kPollTimeout{ 1000 };
+    // Idle sessions are removed at least this often (S9).
     constexpr std::int64_t kIdleSweepIntervalMs = 1000;
+    // If the loop falls this far behind the tick schedule, it skips ahead instead of catching up.
+    constexpr std::int64_t kMaxTickLagMs = 250;
 
     // Binds `socket` to the first free TCP port in [first, kPortRangeEnd].
     // Returns the bound port, or -1 if every port in the range is taken.
@@ -64,8 +67,8 @@ namespace
         return out;
     }
 
-    // server.cfg in the folder of the running exe.
-    std::wstring DefaultConfigPath()
+    // The folder of the running exe, with a trailing separator.
+    std::wstring ExeFolder()
     {
         std::wstring path(MAX_PATH, L'\0');
         for (;;)
@@ -81,7 +84,53 @@ namespace
             path.resize(path.size() * 2);
         }
         const std::size_t slash = path.find_last_of(L"\\/");
-        return (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"server.cfg";
+        return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1);
+    }
+
+    std::wstring FolderOf(const std::wstring& path)
+    {
+        const std::size_t slash = path.find_last_of(L"\\/");
+        return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1);
+    }
+
+    std::wstring FromUtf8(const std::string& text)
+    {
+        if (text.empty())
+            return std::wstring();
+        const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
+        std::wstring out(static_cast<std::size_t>(size), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), &out[0], size);
+        return out;
+    }
+
+    bool FileExists(const std::wstring& path)
+    {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    // game.map_file: absolute, or relative to the config file's folder, else the exe's folder.
+    std::wstring ResolveMapPath(const std::string& mapFile, const std::wstring& configPath)
+    {
+        const std::wstring file = FromUtf8(mapFile);
+        const bool absolute = (file.size() > 1 && file[1] == L':') || (!file.empty() && (file[0] == L'\\' || file[0] == L'/'));
+        if (absolute)
+            return file;
+        const std::wstring nextToConfig = FolderOf(configPath) + file;
+        return FileExists(nextToConfig) ? nextToConfig : ExeFolder() + file;
+    }
+
+    // Loads the map (M1, A15). The server cannot run gameplay without one.
+    bool LoadMap(const std::wstring& path, fps::MapData* map)
+    {
+        std::vector<std::string> errors;
+        const bool ok = fps::LoadMapFile(path, ToUtf8(path), map, &errors);
+        for (const std::string& error : errors)
+            fps::Log() << "map error: " << error;
+        if (ok)
+            fps::Log() << "map: loaded " << ToUtf8(path) << " (" << map->boxes.size() << " boxes, "
+                       << map->spawns.size() << " spawns)";
+        return ok;
     }
 
     // Reads server.cfg once (S12, A9). Never fails: problems fall back to defaults.
@@ -102,11 +151,12 @@ namespace
 }
 
 // Usage: FPS-Multiplayer-Sample-Server.exe [--config <path to server.cfg>]
+// The map (game.map_file, default arena.map) is read next to the config file, else next to the exe.
 int wmain(int argc, wchar_t** argv)
 {
     GOOGLE_PROTOBUF_VERIFY_VERSION;
 
-    std::wstring configPath = DefaultConfigPath();
+    std::wstring configPath = ExeFolder() + L"server.cfg";
     for (int i = 1; i < argc; ++i)
     {
         const std::wstring arg = argv[i];
@@ -120,6 +170,12 @@ int wmain(int argc, wchar_t** argv)
         }
     }
     const fps::ServerConfig config = LoadServerConfig(configPath);
+    fps::MapData map;
+    if (!LoadMap(ResolveMapPath(config.game.mapFile, configPath), &map))
+    {
+        std::cerr << "Cannot start without a valid map (game.map_file).\n";
+        return 1;
+    }
 
     zmq::context_t context{ 1 };
 
@@ -149,16 +205,20 @@ int wmain(int argc, wchar_t** argv)
               << "Waiting for messages..." << std::endl;
 
     fps::Transport transport{ router, publisher };
-    fps::RoomManager rooms{ transport, config.chat };
+    fps::RoomManager rooms{ transport, config, map };
     fps::Dispatcher dispatcher{ transport, rooms };
 
-    // Single thread: wait for a request (or the poll timeout), handle it, and sweep
-    // idle sessions on a timer, so the sweep also runs while messages keep arriving.
+    // Single thread: wait for a request or the next game tick (S7), handle it, run the
+    // tick when it is due, and sweep idle sessions on a timer. Ticks and the sweep also
+    // run while messages keep arriving, because the time is checked after every message.
     zmq::pollitem_t items[] = { { router.handle(), 0, ZMQ_POLLIN, 0 } };
+    const std::int64_t tickIntervalMs = rooms.TickIntervalMs();
     std::int64_t lastSweepMs = fps::SteadyMs();
+    std::int64_t nextTickMs = lastSweepMs + tickIntervalMs;
     while (true)
     {
-        zmq::poll(items, 1, kPollTimeout);
+        const std::int64_t waitMs = std::max<std::int64_t>(0, nextTickMs - fps::SteadyMs());
+        zmq::poll(items, 1, std::chrono::milliseconds(waitMs));
         if (items[0].revents & ZMQ_POLLIN)
         {
             // A ROUTER prepends the sender's routing id frame to every message.
@@ -168,6 +228,13 @@ int wmain(int argc, wchar_t** argv)
         }
 
         const std::int64_t nowMs = fps::SteadyMs();
+        if (nowMs >= nextTickMs)
+        {
+            rooms.Tick(nowMs);
+            nextTickMs += tickIntervalMs;
+            if (nowMs - nextTickMs > kMaxTickLagMs)
+                nextTickMs = nowMs + tickIntervalMs;
+        }
         if (nowMs - lastSweepMs >= kIdleSweepIntervalMs)
         {
             rooms.RemoveIdleSessions(nowMs);

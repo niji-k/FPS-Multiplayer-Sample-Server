@@ -1,0 +1,12 @@
+# Test map for the T3 match run (see match.cfg). Same format as config/arena.map.
+bounds  -20 -5 -20   20 20 20
+
+box   0 -0.5  0    40 1 40      0 0    # floor, top at y = 0
+# Two thin walls east of the spawns, rotated so they are thin along X: their faces are at
+# x = 4.9. Unrotated they would span x 2..8, so a hit at x ~ 4.8 proves the rotation.
+box   5  2   -5     6 4 0.2    90 0
+box   5  2    5     6 4 0.2    90 0
+
+# Two spawns 10 m apart, facing each other.
+spawn  0 0 -5     0
+spawn  0 0  5   180

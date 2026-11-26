@@ -25,30 +25,62 @@ namespace fps
         }
     }
 
-    // --- Room ---
-
-    std::uint32_t RoomManager::Room::PlayerCount() const
-    {
-        std::uint32_t count = 0;
-        for (const PlayerInfo& member : members)
-            if (member.role() == ROLE_PLAYER)
-                ++count;
-        return count;
-    }
-
-    int RoomManager::Room::IndexOf(std::uint32_t playerId) const
-    {
-        for (std::size_t i = 0; i < members.size(); ++i)
-            if (members[i].player_id() == playerId)
-                return static_cast<int>(i);
-        return -1;
-    }
-
     // --- RoomManager ---
 
-    RoomManager::RoomManager(Transport& transport, const ChatConfig& chatConfig)
-        : transport_(transport), chatConfig_(chatConfig)
+    RoomManager::RoomManager(Transport& transport, const ServerConfig& config, const MapData& map)
+        : transport_(transport), chatConfig_(config.chat),
+          game_(transport, config.match, config.game, map, [this] { roomListDirty_ = true; })
     {
+    }
+
+    Room* RoomManager::RoomOf(const std::string& routingId, std::uint32_t* playerId)
+    {
+        auto session = sessions_.find(routingId);
+        if (session == sessions_.end() || session->second.roomId == 0)
+            return nullptr;
+        auto room = rooms_.find(session->second.roomId);
+        if (room == rooms_.end())
+            return nullptr;
+        *playerId = session->second.playerId;
+        return &room->second;
+    }
+
+    void RoomManager::Tick(std::int64_t nowMs)
+    {
+        for (auto& entry : rooms_)
+            game_.Tick(entry.second, nowMs);
+        if (roomListDirty_)
+        {
+            roomListDirty_ = false;
+            PushRoomList();
+        }
+    }
+
+    void RoomManager::OnMove(const std::string& routingId, const ReqMove& req, std::int64_t nowMs)
+    {
+        std::uint32_t playerId = 0;
+        if (Room* room = RoomOf(routingId, &playerId))
+            game_.OnMove(*room, playerId, req, nowMs);
+        // A fall below the kill height may have applied a pending role change.
+        if (roomListDirty_)
+        {
+            roomListDirty_ = false;
+            PushRoomList();
+        }
+    }
+
+    void RoomManager::OnFire(const std::string& routingId, const ReqFire& req, std::int64_t nowMs)
+    {
+        std::uint32_t playerId = 0;
+        if (Room* room = RoomOf(routingId, &playerId))
+            game_.OnFire(*room, playerId, req, nowMs);
+    }
+
+    void RoomManager::OnReload(const std::string& routingId, std::int64_t nowMs)
+    {
+        std::uint32_t playerId = 0;
+        if (Room* room = RoomOf(routingId, &playerId))
+            game_.OnReload(*room, playerId, nowMs);
     }
 
     RoomManager::Session& RoomManager::SessionFor(const std::string& routingId)
@@ -64,8 +96,8 @@ namespace fps
         out->set_room_id(room.id);
         out->set_name(room.name);
         out->set_max_players(room.maxPlayers);
-        for (const PlayerInfo& member : room.members)
-            *out->add_players() = member;
+        for (const Member& member : room.members)
+            *out->add_players() = member.info;
     }
 
     void RoomManager::FillRoomList(google::protobuf::RepeatedPtrField<RoomSummary>* out) const
@@ -169,17 +201,21 @@ namespace fps
             room.name = req.room_name();
             room.maxPlayers = maxPlayers;
 
-            PlayerInfo member;
-            member.set_player_id(session.playerId);
-            member.set_display_name(req.display_name());
-            member.set_role(ROLE_SPECTATOR);
+            Member member;
+            member.info.set_player_id(session.playerId);
+            member.info.set_display_name(req.display_name());
+            member.info.set_role(ROLE_SPECTATOR);
             room.members.push_back(member);
             session.roomId = room.id;
+            Log() << "player " << session.playerId << " created room " << room.id << " \"" << room.name << "\"";
+            const std::int64_t nowMs = SteadyMs();
+            game_.BeginRoom(room, nowMs); // STARTING; nobody is subscribed yet, the reply carries it.
 
             res->set_result(ROOM_OK);
             FillRoomInfo(room, res->mutable_room());
             res->set_your_player_id(session.playerId);
-            Log() << "player " << session.playerId << " created room " << room.id << " \"" << room.name << "\"";
+            game_.FillMatchState(room, nowMs, res->mutable_match());
+            game_.FillGameConfig(res->mutable_game());
         }
 
         transport_.Reply(routingId, reply);
@@ -208,10 +244,10 @@ namespace fps
         else
         {
             Room& room = it->second;
-            PlayerInfo member;
-            member.set_player_id(session.playerId);
-            member.set_display_name(req.display_name());
-            member.set_role(ROLE_SPECTATOR);
+            Member member;
+            member.info.set_player_id(session.playerId);
+            member.info.set_display_name(req.display_name());
+            member.info.set_role(ROLE_SPECTATOR);
             room.members.push_back(member);
             session.roomId = room.id;
 
@@ -220,6 +256,8 @@ namespace fps
             res->set_your_player_id(session.playerId);
             for (const ChatMessage& message : room.chatHistory)
                 *res->add_recent_chat() = message;
+            game_.FillMatchState(room, SteadyMs(), res->mutable_match());
+            game_.FillGameConfig(res->mutable_game());
             Log() << "player " << session.playerId << " joined room " << room.id;
 
             transport_.Reply(routingId, reply);
@@ -227,7 +265,7 @@ namespace fps
             Envelope push;
             ResEnterRoomPush* enter = push.mutable_res_enter_room_push();
             enter->set_room_id(room.id);
-            *enter->mutable_player() = member;
+            *enter->mutable_player() = member.info;
             transport_.Publish(room.id, push);
             PushRoomList();
             return;
@@ -271,39 +309,34 @@ namespace fps
         }
 
         Room& room = it->second;
-        PlayerInfo& member = room.members[index];
+        Member& member = room.members[index];
         const std::uint32_t playersBefore = room.PlayerCount();
-
-        if (req.role() != ROLE_PLAYER && req.role() != ROLE_SPECTATOR)
-            res->set_result(ROOM_INVALID_CHARACTER); // Unknown role value from a newer client.
-        else if (req.role() == ROLE_PLAYER && req.character_id() == 0)
-            res->set_result(ROOM_INVALID_CHARACTER);
-        else if (req.role() == ROLE_PLAYER && member.role() != ROLE_PLAYER && playersBefore >= room.maxPlayers)
-            res->set_result(ROOM_PLAYERS_FULL);
-        else
-        {
-            member.set_role(req.role());
-            member.set_character_id(req.role() == ROLE_PLAYER ? req.character_id() : 0);
-            res->set_result(ROOM_OK);
-        }
-        *res->mutable_you() = member;
+        res->set_result(game_.SetLobbyState(room, member, req.role(), req.character_id()));
+        *res->mutable_you() = member.info;
         transport_.Reply(routingId, reply);
 
         if (res->result() != ROOM_OK)
             return;
 
-        Log() << "player " << member.player_id() << " in room " << room.id << " is now "
-              << (member.role() == ROLE_PLAYER ? "player, character " : "spectator")
-              << (member.role() == ROLE_PLAYER ? std::to_string(member.character_id()) : std::string());
+        const PlayerInfo& info = member.info;
+        Log() << "player " << info.player_id() << " in room " << room.id << " is now "
+              << (info.role() == ROLE_PLAYER ? "player, character " + std::to_string(info.character_id())
+                                             : std::string("spectator"))
+              << (info.has_pending_change()
+                      ? (info.pending_role() == ROLE_PLAYER
+                             ? " (pending: player, character " + std::to_string(info.pending_character_id()) + ")"
+                             : std::string(" (pending: spectator)"))
+                      : std::string());
 
         Envelope push;
         ResLobbyStatePush* state = push.mutable_res_lobby_state_push();
         state->set_room_id(room.id);
-        *state->mutable_player() = member;
+        *state->mutable_player() = info;
         transport_.Publish(room.id, push);
 
         if (room.PlayerCount() != playersBefore)
             PushRoomList();
+        game_.AfterLobbyStateChange(room, info.player_id(), SteadyMs());
     }
 
     void RoomManager::OnChat(const std::string& routingId, std::uint32_t requestId, const ReqChat& req, std::int64_t nowMs)
@@ -334,7 +367,7 @@ namespace fps
         ChatMessage* message = res->mutable_message();
         message->set_seq(room.nextChatSeq++);
         message->set_player_id(session.playerId);
-        message->set_display_name(room.members[index].display_name());
+        message->set_display_name(room.members[index].info.display_name());
         message->set_text(text);
         message->set_sent_at_ms(WallClockMs());
 

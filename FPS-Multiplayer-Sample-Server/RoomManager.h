@@ -1,6 +1,8 @@
 #pragma once
 
 // Room state, room requests (task S3), chat (task S5) and idle sessions (task S9).
+// The match loop and gameplay of each room (tasks S6, S7) are in Game; RoomManager
+// forwards lobby-state and gameplay requests to it and ticks every room.
 // One client connection (ROUTER routing id) is one player (provisional identity, D2).
 // Rooms are removed when their last member leaves; their chat history goes with them.
 // A session that sends nothing for kSessionTimeoutMs is removed as if it had sent
@@ -8,10 +10,12 @@
 
 #include "Chat.h"
 #include "Config.h"
+#include "Game.h"
+#include "Room.h"
+#include "gameplay.pb.h"
 #include "room.pb.h"
 
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -32,7 +36,11 @@ namespace fps
         static constexpr std::size_t   kMaxMembers          = 32; // Players + spectators.
         static constexpr std::int64_t  kSessionTimeoutMs    = 10000;
 
-        RoomManager(Transport& transport, const ChatConfig& chatConfig);
+        RoomManager(Transport& transport, const ServerConfig& config, const MapData& map);
+
+        std::int64_t TickIntervalMs() const { return game_.TickIntervalMs(); }
+        // One game tick for every room (match phases, bullets, respawns, snapshots).
+        void Tick(std::int64_t nowMs);
 
         // Records activity for a routing id. Call for every message it sends.
         // nowMs is a steady (monotonic) clock.
@@ -47,6 +55,10 @@ namespace fps
         void OnLeaveRoom(const std::string& routingId, std::uint32_t requestId, const ReqLeaveRoom& req);
         void OnSetLobbyState(const std::string& routingId, std::uint32_t requestId, const ReqSetLobbyState& req);
         void OnChat(const std::string& routingId, std::uint32_t requestId, const ReqChat& req, std::int64_t nowMs);
+        // Fire-and-forget gameplay requests (no reply).
+        void OnMove(const std::string& routingId, const ReqMove& req, std::int64_t nowMs);
+        void OnFire(const std::string& routingId, const ReqFire& req, std::int64_t nowMs);
+        void OnReload(const std::string& routingId, std::int64_t nowMs);
 
     private:
         struct Session
@@ -57,20 +69,9 @@ namespace fps
             chat::RateLimiter chatLimiter; // Per player, so leaving and rejoining does not reset it.
         };
 
-        struct Room
-        {
-            std::uint32_t id = 0;
-            std::string name;
-            std::uint32_t maxPlayers = 0;
-            std::vector<PlayerInfo> members; // Join order.
-            std::deque<ChatMessage> chatHistory; // Last chatConfig_.historySize, oldest first.
-            std::uint32_t nextChatSeq = 1;
-
-            std::uint32_t PlayerCount() const;
-            int IndexOf(std::uint32_t playerId) const;
-        };
-
         Session& SessionFor(const std::string& routingId);
+        // The room the routing id's session is in, or null.
+        Room* RoomOf(const std::string& routingId, std::uint32_t* playerId);
         void FillRoomInfo(const Room& room, RoomInfo* out) const;
         void FillRoomList(google::protobuf::RepeatedPtrField<RoomSummary>* out) const;
         void PushRoomList();
@@ -79,6 +80,8 @@ namespace fps
 
         Transport& transport_;
         const ChatConfig chatConfig_;
+        Game game_;
+        bool roomListDirty_ = false; // Set by Game when a pending change alters a player count.
         std::map<std::uint32_t, Room> rooms_;                  // Ordered by id = list order.
         std::unordered_map<std::string, Session> sessions_;   // Key: routing id.
         std::uint32_t nextRoomId_ = 1;

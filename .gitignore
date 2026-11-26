@@ -54,3 +54,6 @@ tools/testclient/*.pdb
 tools/testclient/*.ilk
 tools/testclient/*.dll
 tools/testclient/*.log
+
+# Copy of config/arena.map made by tools/testclient/build.bat
+tools/testclient/arena.map

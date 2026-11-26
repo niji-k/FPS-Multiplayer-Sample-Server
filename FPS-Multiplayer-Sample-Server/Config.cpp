@@ -1,6 +1,10 @@
 #include "Config.h"
 
+#include <cstdlib>
 #include <fstream>
+#include <functional>
+#include <locale>
+#include <sstream>
 
 namespace fps
 {
@@ -35,27 +39,179 @@ namespace fps
             return true;
         }
 
+        // Strict non-negative decimal number: digits with at most one '.', at least one
+        // digit, no sign, no exponent, no trailing text; then checked against the range.
+        bool ParseNumber(const std::string& text, double minValue, double maxValue, double* out)
+        {
+            if (text.empty() || text.size() > 20)
+                return false;
+            int dots = 0, digits = 0;
+            for (char c : text)
+            {
+                if (c == '.')
+                    ++dots;
+                else if (c >= '0' && c <= '9')
+                    ++digits;
+                else
+                    return false;
+            }
+            if (dots > 1 || digits == 0)
+                return false;
+            std::istringstream in(text);
+            in.imbue(std::locale::classic());
+            double value = 0.0;
+            in >> value;
+            if (in.fail() || value < minValue || value > maxValue)
+                return false;
+            *out = value;
+            return true;
+        }
+
+        enum class Kind { Integer, Number, Text };
+
         struct Setting
         {
-            const char* key;
-            std::int64_t minValue;
-            std::int64_t maxValue;
+            std::string key;
+            Kind kind;
+            double minValue; // Integer/Number: value range. Text: length range in bytes.
+            double maxValue;
+            std::function<void(ServerConfig&, std::int64_t, double, const std::string&)> set;
+            std::function<std::string(const ServerConfig&)> get;
         };
 
-        const Setting kSettings[] = {
-            { "chat.rate_limit.count", 1, 1000 },
-            { "chat.rate_limit.window_ms", 1, 3600000 },
-            { "chat.history_size", 0, 1000 },
-        };
-
-        void Apply(const std::string& key, std::int64_t value, ServerConfig* config)
+        std::string FormatNumber(double value)
         {
-            if (key == "chat.rate_limit.count")
-                config->chat.rateLimitCount = static_cast<std::uint32_t>(value);
-            else if (key == "chat.rate_limit.window_ms")
-                config->chat.rateLimitWindowMs = value;
-            else if (key == "chat.history_size")
-                config->chat.historySize = static_cast<std::uint32_t>(value);
+            std::ostringstream out;
+            out.imbue(std::locale::classic());
+            out << value;
+            return out.str();
+        }
+
+        Setting IntSetting(const std::string& key, std::int64_t minValue, std::int64_t maxValue,
+                           std::function<void(ServerConfig&, std::int64_t)> set,
+                           std::function<std::int64_t(const ServerConfig&)> get)
+        {
+            return { key, Kind::Integer, static_cast<double>(minValue), static_cast<double>(maxValue),
+                     [set](ServerConfig& c, std::int64_t i, double, const std::string&) { set(c, i); },
+                     [get](const ServerConfig& c) { return std::to_string(get(c)); } };
+        }
+
+        Setting NumberSetting(const std::string& key, double minValue, double maxValue,
+                              std::function<void(ServerConfig&, double)> set,
+                              std::function<double(const ServerConfig&)> get)
+        {
+            return { key, Kind::Number, minValue, maxValue,
+                     [set](ServerConfig& c, std::int64_t, double d, const std::string&) { set(c, d); },
+                     [get](const ServerConfig& c) { return FormatNumber(get(c)); } };
+        }
+
+        Setting TextSetting(const std::string& key, std::size_t minBytes, std::size_t maxBytes,
+                            std::function<void(ServerConfig&, const std::string&)> set,
+                            std::function<std::string(const ServerConfig&)> get)
+        {
+            return { key, Kind::Text, static_cast<double>(minBytes), static_cast<double>(maxBytes),
+                     [set](ServerConfig& c, std::int64_t, double, const std::string& s) { set(c, s); },
+                     get };
+        }
+
+        // Every known setting, in the order DescribeConfig prints them.
+        // New setting: a field in Config.h and one row here.
+        const std::vector<Setting>& Settings()
+        {
+            static const std::vector<Setting> settings = [] {
+                std::vector<Setting> s;
+                s.push_back(IntSetting("chat.rate_limit.count", 1, 1000,
+                    [](ServerConfig& c, std::int64_t v) { c.chat.rateLimitCount = static_cast<std::uint32_t>(v); },
+                    [](const ServerConfig& c) { return static_cast<std::int64_t>(c.chat.rateLimitCount); }));
+                s.push_back(IntSetting("chat.rate_limit.window_ms", 1, 3600000,
+                    [](ServerConfig& c, std::int64_t v) { c.chat.rateLimitWindowMs = v; },
+                    [](const ServerConfig& c) { return c.chat.rateLimitWindowMs; }));
+                s.push_back(IntSetting("chat.history_size", 0, 1000,
+                    [](ServerConfig& c, std::int64_t v) { c.chat.historySize = static_cast<std::uint32_t>(v); },
+                    [](const ServerConfig& c) { return static_cast<std::int64_t>(c.chat.historySize); }));
+
+                s.push_back(IntSetting("match.starting_ms", 100, 3600000,
+                    [](ServerConfig& c, std::int64_t v) { c.match.startingMs = v; },
+                    [](const ServerConfig& c) { return c.match.startingMs; }));
+                s.push_back(IntSetting("match.ongoing_ms", 100, 3600000,
+                    [](ServerConfig& c, std::int64_t v) { c.match.ongoingMs = v; },
+                    [](const ServerConfig& c) { return c.match.ongoingMs; }));
+                s.push_back(IntSetting("match.finished_ms", 100, 3600000,
+                    [](ServerConfig& c, std::int64_t v) { c.match.finishedMs = v; },
+                    [](const ServerConfig& c) { return c.match.finishedMs; }));
+
+                s.push_back(NumberSetting("game.bullet_speed", 0.1, 1000.0,
+                    [](ServerConfig& c, double v) { c.game.bulletSpeed = v; },
+                    [](const ServerConfig& c) { return c.game.bulletSpeed; }));
+                s.push_back(IntSetting("game.bullet_lifetime_ms", 1, 60000,
+                    [](ServerConfig& c, std::int64_t v) { c.game.bulletLifetimeMs = v; },
+                    [](const ServerConfig& c) { return c.game.bulletLifetimeMs; }));
+                s.push_back(NumberSetting("game.bullet_radius", 0.001, 5.0,
+                    [](ServerConfig& c, double v) { c.game.bulletRadius = v; },
+                    [](const ServerConfig& c) { return c.game.bulletRadius; }));
+                s.push_back(IntSetting("game.respawn_ms", 0, 60000,
+                    [](ServerConfig& c, std::int64_t v) { c.game.respawnMs = v; },
+                    [](const ServerConfig& c) { return c.game.respawnMs; }));
+                s.push_back(IntSetting("game.tick_hz", 1, 240,
+                    [](ServerConfig& c, std::int64_t v) { c.game.tickHz = static_cast<std::uint32_t>(v); },
+                    [](const ServerConfig& c) { return static_cast<std::int64_t>(c.game.tickHz); }));
+                s.push_back(IntSetting("game.snapshot_hz", 1, 240,
+                    [](ServerConfig& c, std::int64_t v) { c.game.snapshotHz = static_cast<std::uint32_t>(v); },
+                    [](const ServerConfig& c) { return static_cast<std::int64_t>(c.game.snapshotHz); }));
+                s.push_back(TextSetting("game.map_file", 1, 1024,
+                    [](ServerConfig& c, const std::string& v) { c.game.mapFile = v; },
+                    [](const ServerConfig& c) { return c.game.mapFile; }));
+
+                for (std::uint32_t id = 1; id <= kCharacterCount; ++id)
+                {
+                    const std::size_t i = id - 1;
+                    const std::string prefix = "character." + std::to_string(id) + ".";
+                    s.push_back(TextSetting(prefix + "name", 1, 16,
+                        [i](ServerConfig& c, const std::string& v) { c.game.characters[i].name = v; },
+                        [i](const ServerConfig& c) { return c.game.characters[i].name; }));
+                    s.push_back(IntSetting(prefix + "max_hp", 1, 100000,
+                        [i](ServerConfig& c, std::int64_t v) { c.game.characters[i].maxHp = static_cast<std::int32_t>(v); },
+                        [i](const ServerConfig& c) { return static_cast<std::int64_t>(c.game.characters[i].maxHp); }));
+                    s.push_back(NumberSetting(prefix + "move_speed", 0.1, 100.0,
+                        [i](ServerConfig& c, double v) { c.game.characters[i].moveSpeed = v; },
+                        [i](const ServerConfig& c) { return c.game.characters[i].moveSpeed; }));
+                    s.push_back(IntSetting(prefix + "magazine", 1, 1000,
+                        [i](ServerConfig& c, std::int64_t v) { c.game.characters[i].magazine = static_cast<std::int32_t>(v); },
+                        [i](const ServerConfig& c) { return static_cast<std::int64_t>(c.game.characters[i].magazine); }));
+                    s.push_back(IntSetting(prefix + "fire_interval_ms", 1, 60000,
+                        [i](ServerConfig& c, std::int64_t v) { c.game.characters[i].fireIntervalMs = v; },
+                        [i](const ServerConfig& c) { return c.game.characters[i].fireIntervalMs; }));
+                    s.push_back(IntSetting(prefix + "reload_ms", 0, 60000,
+                        [i](ServerConfig& c, std::int64_t v) { c.game.characters[i].reloadMs = v; },
+                        [i](const ServerConfig& c) { return c.game.characters[i].reloadMs; }));
+                    s.push_back(IntSetting(prefix + "damage", 0, 100000,
+                        [i](ServerConfig& c, std::int64_t v) { c.game.characters[i].damage = static_cast<std::int32_t>(v); },
+                        [i](const ServerConfig& c) { return static_cast<std::int64_t>(c.game.characters[i].damage); }));
+                }
+                return s;
+            }();
+            return settings;
+        }
+
+        std::string Expected(const Setting& setting)
+        {
+            std::ostringstream out;
+            out.imbue(std::locale::classic());
+            switch (setting.kind)
+            {
+            case Kind::Integer:
+                out << "an integer " << static_cast<std::int64_t>(setting.minValue) << "-"
+                    << static_cast<std::int64_t>(setting.maxValue);
+                break;
+            case Kind::Number:
+                out << "a number " << setting.minValue << "-" << setting.maxValue;
+                break;
+            case Kind::Text:
+                out << "text of " << static_cast<std::int64_t>(setting.minValue) << "-"
+                    << static_cast<std::int64_t>(setting.maxValue) << " bytes";
+                break;
+            }
+            return out.str();
         }
     }
 
@@ -85,7 +241,7 @@ namespace fps
             const std::string valueText = Trim(line.substr(eq + 1));
 
             const Setting* setting = nullptr;
-            for (const Setting& s : kSettings)
+            for (const Setting& s : Settings())
                 if (key == s.key)
                     setting = &s;
             if (setting == nullptr)
@@ -94,15 +250,30 @@ namespace fps
                 continue;
             }
 
-            std::int64_t value = 0;
-            if (!ParseInt(valueText, setting->minValue, setting->maxValue, &value))
+            std::int64_t intValue = 0;
+            double numberValue = 0.0;
+            bool ok = false;
+            switch (setting->kind)
             {
-                warnings->push_back(where + "bad value '" + valueText + "' for " + key + " (expected an integer "
-                                    + std::to_string(setting->minValue) + "-" + std::to_string(setting->maxValue)
-                                    + "), keeping the default");
+            case Kind::Integer:
+                ok = ParseInt(valueText, static_cast<std::int64_t>(setting->minValue),
+                              static_cast<std::int64_t>(setting->maxValue), &intValue);
+                break;
+            case Kind::Number:
+                ok = ParseNumber(valueText, setting->minValue, setting->maxValue, &numberValue);
+                break;
+            case Kind::Text:
+                ok = valueText.size() >= static_cast<std::size_t>(setting->minValue)
+                    && valueText.size() <= static_cast<std::size_t>(setting->maxValue);
+                break;
+            }
+            if (!ok)
+            {
+                warnings->push_back(where + "bad value '" + valueText + "' for " + key + " (expected "
+                                    + Expected(*setting) + "), keeping the default");
                 continue;
             }
-            Apply(key, value, config);
+            setting->set(*config, intValue, numberValue, valueText);
         }
     }
 
@@ -119,10 +290,9 @@ namespace fps
 
     std::vector<std::string> DescribeConfig(const ServerConfig& config)
     {
-        return {
-            "chat.rate_limit.count = " + std::to_string(config.chat.rateLimitCount),
-            "chat.rate_limit.window_ms = " + std::to_string(config.chat.rateLimitWindowMs),
-            "chat.history_size = " + std::to_string(config.chat.historySize),
-        };
+        std::vector<std::string> lines;
+        for (const Setting& setting : Settings())
+            lines.push_back(setting.key + " = " + setting.get(config));
+        return lines;
     }
 }
