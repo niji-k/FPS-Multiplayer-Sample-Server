@@ -1,5 +1,6 @@
 #include "Game.h"
 
+#include "Clock.h"
 #include "Collision.h"
 #include "Log.h"
 #include "Transport.h"
@@ -131,6 +132,7 @@ namespace fps
     {
         out->set_phase(room.phase);
         out->set_remaining_ms(static_cast<std::uint32_t>(std::max<std::int64_t>(0, room.phaseEndsMs - nowMs)));
+        out->set_sent_at_ms(WallClockMs()); // U8: lets clients order states (join reply vs push).
         if (room.phase == PHASE_FINISHED)
             for (const MatchResultEntry& entry : room.results)
                 *out->add_results() = entry;

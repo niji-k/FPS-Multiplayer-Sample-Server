@@ -15,6 +15,7 @@
 // Runs from any folder. The offline checks read server.cfg and arena.map from the current
 // folder, else from next to the exe (build.bat copies both from config\ there).
 #include "Bullets.h"
+#include "Clock.h"
 #include "Collision.h"
 #include "Config.h"
 #include "Map.h"
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -262,6 +264,8 @@ static void RunDefaultSuite()
     CHECK(cr.room().players(0).role() == ROLE_SPECTATOR);
     // S6/S7: a new room starts in STARTING; the reply carries the game config (defaults).
     CHECK(cr.match().phase() == PHASE_STARTING);
+    CHECK(std::llabs(cr.match().sent_at_ms() - WallClockMs()) < 5000); // U8: server wall clock, Unix ms.
+    const std::int64_t createdStamp = cr.match().sent_at_ms(); // cr points into r, which is reused below.
     CHECK(cr.match().remaining_ms() > 14000 && cr.match().remaining_ms() <= 15000 && cr.match().results_size() == 0);
     CHECK(cr.game().characters_size() == 3 && cr.game().bullet_speed() == 25.0f && cr.game().respawn_ms() == 0);
     CHECK(cr.game().characters_size() == 3 && cr.game().characters(1).character_id() == 2
@@ -283,6 +287,8 @@ static void RunDefaultSuite()
     CHECK(bobId != 0 && bobId != aliceId);
     CHECK(r.res_join_room().room().players_size() == 2);
     CHECK(r.res_join_room().match().phase() == PHASE_STARTING);
+    CHECK(r.res_join_room().match().sent_at_ms() >= createdStamp
+          && std::llabs(r.res_join_room().match().sent_at_ms() - WallClockMs()) < 5000);
     CHECK(r.res_join_room().game().characters_size() == 3);
     CHECK(a.Push(topic, push) && topic == roomTopic && push.payload_case() == Envelope::kResEnterRoomPush
           && push.res_enter_room_push().player().player_id() == bobId
@@ -993,6 +999,21 @@ static std::wstring FolderOf(const std::wstring& path)
     return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1);
 }
 
+// U8: every MatchState carries sent_at_ms (server wall clock, Unix ms). The test runs on
+// the server's machine, so it must be near this clock, and it never goes down in a room.
+static std::int64_t g_lastMatchStamp = 0;
+
+static bool StampOk(const MatchState& state)
+{
+    const bool ok = state.sent_at_ms() >= g_lastMatchStamp && std::llabs(state.sent_at_ms() - WallClockMs()) < 2000;
+    if (ok)
+        g_lastMatchStamp = state.sent_at_ms();
+    else
+        std::printf("  sent_at_ms %lld, previous %lld, local clock %lld\n", static_cast<long long>(state.sent_at_ms()),
+                    static_cast<long long>(g_lastMatchStamp), static_cast<long long>(WallClockMs()));
+    return ok;
+}
+
 static void RunMatchSuite(const std::string& cfgArg)
 {
     const std::wstring cfgPath(cfgArg.begin(), cfgArg.end()); // ASCII paths only (test tool).
@@ -1029,6 +1050,8 @@ static void RunMatchSuite(const std::string& cfgArg)
     const std::uint32_t aliceId = cr.your_player_id();
     const std::string topic = RoomTopic(roomId);
     CHECK(cr.match().phase() == PHASE_STARTING);
+    g_lastMatchStamp = 0;
+    CHECK(StampOk(cr.match()));
     CHECK(cr.match().remaining_ms() <= mc.startingMs && cr.match().remaining_ms() + 500 > mc.startingMs);
     CHECK(cr.game().characters_size() == 3 && cr.game().characters(0).damage() == damage1
           && cr.game().characters(0).magazine() == magazine1 && cr.game().characters(2).max_hp() == gc.characters[2].maxHp);
@@ -1044,9 +1067,15 @@ static void RunMatchSuite(const std::string& cfgArg)
     const std::uint32_t bobId = r.res_join_room().your_player_id();
     CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().match().phase() == PHASE_STARTING
           && r.res_join_room().game().characters_size() == 3);
-    const std::uint32_t carolId = c.Request(Join(roomId, "carol")).res_join_room().your_player_id();
-    const std::uint32_t daveId = d.Request(Join(roomId, "dave")).res_join_room().your_player_id();
-    CHECK(o.Request(Join(roomId, "olive")).res_join_room().result() == ROOM_OK);
+    CHECK(StampOk(r.res_join_room().match()));
+    r = c.Request(Join(roomId, "carol"));
+    const std::uint32_t carolId = r.res_join_room().your_player_id();
+    CHECK(StampOk(r.res_join_room().match()));
+    r = d.Request(Join(roomId, "dave"));
+    const std::uint32_t daveId = r.res_join_room().your_player_id();
+    CHECK(StampOk(r.res_join_room().match()));
+    r = o.Request(Join(roomId, "olive"));
+    CHECK(r.res_join_room().result() == ROOM_OK && StampOk(r.res_join_room().match()));
     CHECK(carolId != 0 && daveId != 0);
 
     // Lobby changes in STARTING apply at once; character ids are 1-3.
@@ -1068,6 +1097,10 @@ static void RunMatchSuite(const std::string& cfgArg)
     const MatchState ongoing = push.res_match_state_push().state();
     std::printf("  ONGOING %lld ms after create\n", MsSince(createdAt));
     CHECK(push.res_match_state_push().room_id() == roomId && ongoing.phase() == PHASE_ONGOING);
+    CHECK(StampOk(ongoing));
+    // The stamps are taken when each state is built: STARTING lasted starting_ms (+ up to a tick).
+    CHECK(ongoing.sent_at_ms() - cr.match().sent_at_ms() + 100 >= mc.startingMs
+          && ongoing.sent_at_ms() - cr.match().sent_at_ms() <= mc.startingMs + 300);
     CHECK(ongoing.remaining_ms() <= mc.ongoingMs && ongoing.remaining_ms() + 500 > mc.ongoingMs);
     CHECK(MsSince(createdAt) + 200 >= mc.startingMs);
     std::map<std::uint32_t, PlayerState> spawned;
@@ -1289,6 +1322,7 @@ static void RunMatchSuite(const std::string& cfgArg)
     r = e.Request(Join(roomId, "erin"));
     CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().match().phase() == PHASE_ONGOING
           && r.res_join_room().match().remaining_ms() < mc.ongoingMs && r.res_join_room().game().characters_size() == 3);
+    CHECK(StampOk(r.res_join_room().match()));
     CHECK(e.Request(Leave()).res_leave_room().result() == ROOM_OK);
     std::printf("  ONGOING checks done %lld ms into the match\n", MsSince(ongoingAt));
 
@@ -1297,7 +1331,7 @@ static void RunMatchSuite(const std::string& cfgArg)
     CHECK(Expect(o, Envelope::kResMatchStatePush, untilFinished, push));
     const auto finishedAt = std::chrono::steady_clock::now();
     const MatchState finished = push.res_match_state_push().state();
-    CHECK(finished.phase() == PHASE_FINISHED);
+    CHECK(finished.phase() == PHASE_FINISHED && StampOk(finished));
     CHECK(MsSince(ongoingAt) + 200 >= mc.ongoingMs);
     // alice 1 kill 1 death; dave 0/0; bob 0/1. Not carol (left), olive or erin (never spawned).
     CHECK(finished.results_size() == 3);
@@ -1320,12 +1354,13 @@ static void RunMatchSuite(const std::string& cfgArg)
     CHECK(g_seen[Envelope::kResBulletPush] == 0 && g_seen[Envelope::kResSpawnPush] == 0);
     r = e.Request(Join(roomId, "erin"));
     CHECK(r.res_join_room().match().phase() == PHASE_FINISHED && r.res_join_room().match().results_size() == 3);
+    CHECK(StampOk(r.res_join_room().match())); // A join reply during FINISHED is stamped when built, after the push.
     CHECK(e.Request(Leave()).res_leave_room().result() == ROOM_OK);
 
     // --- STARTING again: results cleared, changes apply at once ---
     CHECK(Expect(o, Envelope::kResMatchStatePush, static_cast<int>(mc.finishedMs) + 1000, push));
     const MatchState again = push.res_match_state_push().state();
-    CHECK(again.phase() == PHASE_STARTING && again.results_size() == 0);
+    CHECK(again.phase() == PHASE_STARTING && again.results_size() == 0 && StampOk(again));
     CHECK(MsSince(finishedAt) + 200 >= mc.finishedMs);
     r = b.Request(State(ROLE_PLAYER, 2));
     CHECK(r.res_set_lobby_state().result() == ROOM_OK && r.res_set_lobby_state().you().character_id() == 2

@@ -68,6 +68,8 @@ namespace fps
         void OnReload(Room& room, std::uint32_t playerId, std::int64_t nowMs);
         void OnRespawn(Room& room, std::uint32_t playerId, std::int64_t nowMs);
 
+        // Every MatchState the server sends is built here (pushes and create/join replies);
+        // sent_at_ms is the wall clock at that moment (U8).
         void FillMatchState(const Room& room, std::int64_t nowMs, MatchState* out) const;
         void FillGameConfig(GameConfig* out) const;
 

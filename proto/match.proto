@@ -10,6 +10,9 @@
 //
 // ResMatchStatePush goes to the room topic on every phase change. ResCreateRoom and
 // ResJoinRoom carry the current MatchState, so a client never has to wait for a push.
+// Every MatchState carries sent_at_ms (decision U8): when a client holds two states for
+// the same room (e.g. the join reply and a push that arrived while joining), the one with
+// the larger sent_at_ms is newer; on a tie, compare the phase order, then remaining_ms.
 
 syntax = "proto3";
 
@@ -41,6 +44,8 @@ message MatchState {
   reserved 3;                             // Was match_number (removed by the user, 2026-11-26).
   reserved "match_number";
   repeated MatchResultEntry results = 4;  // FINISHED only. Sorted: kills desc, deaths asc, player_id asc.
+  int64 sent_at_ms = 5;                   // Server wall clock (Unix ms) when this state was built. Never decreases within a room
+                                          // (unless the server's clock is set back).
 }
 
 // Room topic: the phase changed.
