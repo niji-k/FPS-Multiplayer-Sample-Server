@@ -9,8 +9,9 @@
 //   STARTING  No characters. Kills/deaths reset when it begins. Lobby changes apply at once.
 //   ONGOING   Every player spawns. Spectators who become players spawn at once. A player
 //             with a live character who changes role/character gets a pending change,
-//             applied on death (or when ONGOING ends). Dead players respawn after
-//             game.respawn_ms at the spawn point farthest from living enemies.
+//             applied on death (or when ONGOING ends). Dead players respawn when they
+//             send ReqRespawn (U7), at least game.respawn_ms after death, at the spawn
+//             point farthest from living enemies. There is no automatic respawn.
 //   FINISHED  Characters despawn, bullets vanish, pending changes apply. Results: every
 //             member who spawned this match, by kills desc, deaths asc, player_id asc.
 //
@@ -51,7 +52,7 @@ namespace fps
 
         // A new room: starts in STARTING.
         void BeginRoom(Room& room, std::int64_t nowMs);
-        // One tick for one room: phase changes, reloads, respawns, bullets, snapshots.
+        // One tick for one room: phase changes, reloads, bullets, snapshots.
         void Tick(Room& room, std::int64_t nowMs);
 
         // ReqSetLobbyState after the membership check. On ROOM_OK the member's PlayerInfo
@@ -65,6 +66,7 @@ namespace fps
         void OnMove(Room& room, std::uint32_t playerId, const ReqMove& req, std::int64_t nowMs);
         void OnFire(Room& room, std::uint32_t playerId, const ReqFire& req, std::int64_t nowMs);
         void OnReload(Room& room, std::uint32_t playerId, std::int64_t nowMs);
+        void OnRespawn(Room& room, std::uint32_t playerId, std::int64_t nowMs);
 
         void FillMatchState(const Room& room, std::int64_t nowMs, MatchState* out) const;
         void FillGameConfig(GameConfig* out) const;

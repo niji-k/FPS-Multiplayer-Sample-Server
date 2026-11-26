@@ -12,8 +12,8 @@
 // Rules:
 //   - The payload case is the message type ID (its field number).
 //   - req_* carries a request_id != 0 chosen by the client. The matching res_* echoes it.
-//     Exception: ReqMove, ReqFire and ReqReload (400-402) are fire-and-forget. Any
-//     request_id is accepted (0 is fine), they get no reply, and invalid ones are dropped.
+//     Exception: ReqMove, ReqFire, ReqReload and ReqRespawn (400-403) are fire-and-forget.
+//     Any request_id is accepted (0 is fine), they get no reply, and invalid ones are dropped.
 //   - *_push always has request_id = 0.
 //   - A request that fails at the envelope level gets an Envelope with the same
 //     request_id, error != ERROR_NONE, and no payload.
@@ -45,7 +45,7 @@ enum ErrorCode {
   ERROR_NONE = 0;
   ERROR_MALFORMED = 1;     // Could not parse the Envelope.
   ERROR_UNKNOWN_TYPE = 2;  // Empty or unsupported payload case.
-  ERROR_BAD_REQUEST = 3;   // Parsed, but request_id is 0 (except 400-402) or the payload is invalid.
+  ERROR_BAD_REQUEST = 3;   // Parsed, but request_id is 0 (except 400-403) or the payload is invalid.
   ERROR_INTERNAL = 4;      // Server-side failure.
 }
 
@@ -86,6 +86,7 @@ message Envelope {
     ReqMove req_move = 400;
     ReqFire req_fire = 401;
     ReqReload req_reload = 402;
+    ReqRespawn req_respawn = 403;
     ResSnapshotPush res_snapshot_push = 410;
     ResSpawnPush res_spawn_push = 411;
     ResBulletPush res_bullet_push = 412;

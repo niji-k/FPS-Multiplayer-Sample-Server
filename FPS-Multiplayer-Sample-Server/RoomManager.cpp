@@ -83,6 +83,13 @@ namespace fps
             game_.OnReload(*room, playerId, nowMs);
     }
 
+    void RoomManager::OnRespawn(const std::string& routingId, std::int64_t nowMs)
+    {
+        std::uint32_t playerId = 0;
+        if (Room* room = RoomOf(routingId, &playerId))
+            game_.OnRespawn(*room, playerId, nowMs);
+    }
+
     RoomManager::Session& RoomManager::SessionFor(const std::string& routingId)
     {
         Session& session = sessions_[routingId];

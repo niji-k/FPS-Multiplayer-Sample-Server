@@ -32,8 +32,8 @@ namespace fps
         bool hasFired = false;           // lastFireMs is valid.
         std::int64_t lastMoveMs = 0;     // Time of the last accepted pose (or the spawn).
         std::uint32_t lastMoveSeq = 0;
-        bool waitingRespawn = false;
-        std::int64_t respawnAtMs = 0;
+        bool awaitingRespawn = false;        // Died as a player this ONGOING; spawns only on ReqRespawn (U7).
+        std::int64_t respawnAllowedAtMs = 0; // Death time + game.respawn_ms.
     };
 
     struct Member

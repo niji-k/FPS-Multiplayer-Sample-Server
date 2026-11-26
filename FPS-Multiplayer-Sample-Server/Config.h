@@ -56,7 +56,7 @@ namespace fps
         double bulletSpeed = 25.0;           // game.bullet_speed       (0.1-1000 m/s)
         std::int64_t bulletLifetimeMs = 3000; // game.bullet_lifetime_ms (1-60000)
         double bulletRadius = 0.1;           // game.bullet_radius      (0.001-5 m)
-        std::int64_t respawnMs = 3000;       // game.respawn_ms         (0-60000)
+        std::int64_t respawnMs = 0;          // game.respawn_ms         (0-60000; minimum wait before ReqRespawn, U7)
         std::uint32_t tickHz = 30;           // game.tick_hz            (1-240)
         std::uint32_t snapshotHz = 20;       // game.snapshot_hz        (1-240; at most one per tick)
         std::string mapFile = "arena.map";   // game.map_file           (text; relative = next to the config file, else next to the exe)

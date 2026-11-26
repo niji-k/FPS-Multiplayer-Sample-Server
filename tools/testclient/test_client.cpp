@@ -263,7 +263,7 @@ static void RunDefaultSuite()
     // S6/S7: a new room starts in STARTING; the reply carries the game config (defaults).
     CHECK(cr.match().phase() == PHASE_STARTING);
     CHECK(cr.match().remaining_ms() > 14000 && cr.match().remaining_ms() <= 15000 && cr.match().results_size() == 0);
-    CHECK(cr.game().characters_size() == 3 && cr.game().bullet_speed() == 25.0f && cr.game().respawn_ms() == 3000);
+    CHECK(cr.game().characters_size() == 3 && cr.game().bullet_speed() == 25.0f && cr.game().respawn_ms() == 0);
     CHECK(cr.game().characters_size() == 3 && cr.game().characters(1).character_id() == 2
           && cr.game().characters(1).name() == "Cube" && cr.game().characters(1).max_hp() == 150
           && cr.game().characters(1).magazine() == 6 && cr.game().characters(1).damage() == 35);
@@ -650,7 +650,7 @@ static void RunGameConfigChecks()
     const ServerConfig d;
     CHECK(d.match.startingMs == 15000 && d.match.ongoingMs == 180000 && d.match.finishedMs == 10000);
     CHECK(d.game.bulletSpeed == 25.0 && d.game.bulletLifetimeMs == 3000 && d.game.bulletRadius == 0.1
-          && d.game.respawnMs == 3000 && d.game.tickHz == 30 && d.game.snapshotHz == 20 && d.game.mapFile == "arena.map");
+          && d.game.respawnMs == 0 && d.game.tickHz == 30 && d.game.snapshotHz == 20 && d.game.mapFile == "arena.map");
     const CharacterConfig* c1 = d.game.Character(1);
     const CharacterConfig* c2 = d.game.Character(2);
     const CharacterConfig* c3 = d.game.Character(3);
@@ -666,10 +666,10 @@ static void RunGameConfigChecks()
     std::vector<std::string> w;
     ServerConfig c = Parse("match.starting_ms = 1500\ngame.bullet_speed = 12.5\ngame.bullet_radius=.25\n"
                            "game.map_file = maps/test arena.map  # comment\ncharacter.2.name = Big Cube\n"
-                           "character.3.move_speed = 7\ncharacter.1.damage = 0\ngame.respawn_ms = 0\n", &w);
+                           "character.3.move_speed = 7\ncharacter.1.damage = 0\ngame.respawn_ms = 2500\n", &w);
     CHECK(w.empty());
     CHECK(c.match.startingMs == 1500 && c.game.bulletSpeed == 12.5 && c.game.bulletRadius == 0.25
-          && c.game.mapFile == "maps/test arena.map" && c.game.respawnMs == 0);
+          && c.game.mapFile == "maps/test arena.map" && c.game.respawnMs == 2500);
     CHECK(c.game.characters[1].name == "Big Cube" && c.game.characters[2].moveSpeed == 7.0 && c.game.characters[0].damage == 0);
 
     // Bad values keep their defaults, one warning each.
@@ -970,6 +970,7 @@ static Envelope Fire(Float3 origin, Float3 direction, std::uint32_t shotSeq)
 }
 
 static Envelope Reload() { Envelope e; e.mutable_req_reload(); return e; }
+static Envelope Respawn() { Envelope e; e.mutable_req_respawn(); return e; }
 
 // Sends a fire-and-forget request, then a ping, so the server has handled it on return.
 static void SendInput(Client& client, const Envelope& env)
@@ -1057,7 +1058,9 @@ static void RunMatchSuite(const std::string& cfgArg)
     // Gameplay input outside ONGOING is ignored.
     g_seen.clear();
     SendInput(a, Fire({ 0, 1.6f, 0 }, { 0, 0, 1 }, 99));
-    CHECK(NoneOf(o, Envelope::kResBulletPush, 300) && g_seen[Envelope::kResSnapshotPush] == 0);
+    SendInput(a, Respawn());
+    CHECK(NoneOf(o, Envelope::kResBulletPush, 300) && g_seen[Envelope::kResSnapshotPush] == 0
+          && g_seen[Envelope::kResSpawnPush] == 0);
 
     // --- ONGOING: phase push, then one spawn push per player ---
     CHECK(Expect(o, Envelope::kResMatchStatePush, static_cast<int>(mc.startingMs) + 1000, push));
@@ -1141,7 +1144,7 @@ static void RunMatchSuite(const std::string& cfgArg)
     CHECK(SnapshotOf(o, aliceId, &st) && st.ammo() == magazine1 - 1 && !st.reloading());
     CHECK(SnapshotOf(o, bobId, &st) && st.hp() == maxHp1 - damage1);
 
-    // --- Pending change, kill, respawn as the new character ---
+    // --- Pending change, kill, manual respawn as the new character (U7) ---
     r = b.Request(State(ROLE_PLAYER, 3));
     const PlayerInfo& bobInfo = r.res_set_lobby_state().you();
     CHECK(r.res_set_lobby_state().result() == ROOM_OK && bobInfo.role() == ROLE_PLAYER && bobInfo.character_id() == 1
@@ -1155,21 +1158,31 @@ static void RunMatchSuite(const std::string& cfgArg)
     CHECK(Expect(o, Envelope::kResHitPush, 2000, push, [&](const Envelope& x) { return x.res_hit_push().victim_id() == bobId; })
           && push.res_hit_push().hp_after() == 0);
     CHECK(Expect(o, Envelope::kResDeathPush, 1000, push) && push.res_death_push().victim_id() == bobId
-          && push.res_death_push().killer_id() == aliceId && push.res_death_push().respawn_in_ms() == gc.respawnMs);
+          && push.res_death_push().killer_id() == aliceId && push.res_death_push().respawn_in_ms() == gc.respawnMs
+          && push.res_death_push().can_respawn());
     const auto bobDiedAt = std::chrono::steady_clock::now();
     CHECK(Expect(o, Envelope::kResLobbyStatePush, 1000, push, [&](const Envelope& x) { return x.res_lobby_state_push().player().player_id() == bobId; }));
     CHECK(push.res_lobby_state_push().player().character_id() == 3 && push.res_lobby_state_push().player().role() == ROLE_PLAYER
           && !push.res_lobby_state_push().player().has_pending_change());
-    // Dead players cannot shoot.
+    // Dead players cannot shoot. ReqRespawn before respawn_ms is ignored, and nothing
+    // respawns on its own: no spawn push until well after the minimum wait.
     g_seen.clear();
     b.SendRaw(Fire(pb + Float3(0, kEyeHeight, 0), { 0, 0, 1 }, 1).SerializeAsString());
-    CHECK(Expect(o, Envelope::kResSpawnPush, static_cast<int>(gc.respawnMs) + 1500, push,
-                 [&](const Envelope& x) { return x.res_spawn_push().player().player_id() == bobId; }));
-    const long long respawnAfter = MsSince(bobDiedAt);
-    CHECK(respawnAfter + 100 >= gc.respawnMs);
-    CHECK(push.res_spawn_push().player().character_id() == 3 && push.res_spawn_push().player().hp() == gc.characters[2].maxHp
-          && push.res_spawn_push().player().ammo() == gc.characters[2].magazine);
+    SendInput(b, Respawn());
+    CHECK(NoneOf(o, Envelope::kResSpawnPush, static_cast<int>(gc.respawnMs) + 500));
     CHECK(g_seen[Envelope::kResBulletPush] == 0);
+    CHECK(MsSince(bobDiedAt) >= gc.respawnMs);
+    // ReqRespawn after the wait: spawns, as the character from the applied pending change.
+    b.SendRaw(Respawn().SerializeAsString());
+    CHECK(Expect(o, Envelope::kResSpawnPush, 1000, push,
+                 [&](const Envelope& x) { return x.res_spawn_push().player().player_id() == bobId; }));
+    CHECK(push.res_spawn_push().player().character_id() == 3 && push.res_spawn_push().player().hp() == gc.characters[2].maxHp
+          && push.res_spawn_push().player().ammo() == gc.characters[2].magazine && push.res_spawn_push().player().alive());
+    // ReqRespawn while alive is ignored (no second spawn, Bob keeps his HP state).
+    g_seen.clear();
+    SendInput(b, Respawn());
+    SendInput(a, Respawn());
+    CHECK(NoneOf(o, Envelope::kResSpawnPush, 300));
 
     // --- Map hits, empty magazine, reload, expiry ---
     // Alice has 1 round left: into the floor (top y = 0), so the bullet stops at y = radius.
@@ -1225,8 +1238,11 @@ static void RunMatchSuite(const std::string& cfgArg)
         a.SendRaw(Move(pa - Float3(0, 1.5f * i, 0), 0.0f, ++seq).SerializeAsString());
     }
     CHECK(Expect(o, Envelope::kResDeathPush, 1500, push) && push.res_death_push().victim_id() == aliceId
-          && push.res_death_push().killer_id() == 0 && push.res_death_push().respawn_in_ms() == gc.respawnMs);
-    CHECK(Expect(o, Envelope::kResSpawnPush, static_cast<int>(gc.respawnMs) + 1500, push,
+          && push.res_death_push().killer_id() == 0 && push.res_death_push().respawn_in_ms() == gc.respawnMs
+          && push.res_death_push().can_respawn());
+    Sleep(static_cast<int>(gc.respawnMs) + 100);
+    a.SendRaw(Respawn().SerializeAsString());
+    CHECK(Expect(o, Envelope::kResSpawnPush, 1000, push,
                  [&](const Envelope& x) { return x.res_spawn_push().player().player_id() == aliceId; })
           && push.res_spawn_push().player().hp() == maxHp1);
 
@@ -1241,6 +1257,30 @@ static void RunMatchSuite(const std::string& cfgArg)
     CHECK(r.res_set_lobby_state().result() == ROOM_OK && aliceInfo.role() == ROLE_PLAYER && aliceInfo.has_pending_change()
           && aliceInfo.pending_role() == ROLE_SPECTATOR && aliceInfo.pending_character_id() == 0);
     CHECK(d.Request(State(ROLE_PLAYER, 1)).res_set_lobby_state().result() == ROOM_PLAYERS_FULL); // slot still held
+    // Carol (alive) asks to spectate, then falls: she dies as a spectator, so she cannot respawn.
+    const Float3 pc = ToFloat3(push.res_spawn_push().player().position());
+    CHECK(c.Request(State(ROLE_SPECTATOR, 0)).res_set_lobby_state().you().has_pending_change());
+    for (int i = 1; i <= 5; ++i)
+    {
+        Sleep(60);
+        c.SendRaw(Move(pc - Float3(0, 1.5f * i, 0), 0.0f, static_cast<std::uint32_t>(i)).SerializeAsString());
+    }
+    CHECK(Expect(o, Envelope::kResDeathPush, 1500, push) && push.res_death_push().victim_id() == carolId
+          && !push.res_death_push().can_respawn() && push.res_death_push().respawn_in_ms() == 0);
+    const auto carolDiedAt = std::chrono::steady_clock::now();
+    CHECK(Expect(o, Envelope::kResLobbyStatePush, 1000, push, [&](const Envelope& x) { return x.res_lobby_state_push().player().player_id() == carolId; })
+          && push.res_lobby_state_push().player().role() == ROLE_SPECTATOR);
+    g_seen.clear();
+    SendInput(c, Respawn()); // a spectator: ignored
+    // Back to player right after dying: no spawn at once (that would skip respawn_ms); she uses ReqRespawn.
+    r = c.Request(State(ROLE_PLAYER, 2));
+    CHECK(r.res_set_lobby_state().result() == ROOM_OK && MsSince(carolDiedAt) + 200 < gc.respawnMs);
+    CHECK(NoneOf(o, Envelope::kResSpawnPush, 200) && g_seen[Envelope::kResSpawnPush] == 0);
+    while (MsSince(carolDiedAt) < gc.respawnMs + 100)
+        Sleep(10);
+    c.SendRaw(Respawn().SerializeAsString());
+    CHECK(Expect(o, Envelope::kResSpawnPush, 1000, push, [&](const Envelope& x) { return x.res_spawn_push().player().player_id() == carolId; })
+          && push.res_spawn_push().player().character_id() == 2);
     CHECK(c.Request(Leave()).res_leave_room().result() == ROOM_OK); // no results entry for carol
     r = d.Request(State(ROLE_PLAYER, 1));
     CHECK(r.res_set_lobby_state().result() == ROOM_OK);
@@ -1275,6 +1315,7 @@ static void RunMatchSuite(const std::string& cfgArg)
           && push.res_lobby_state_push().player().role() == ROLE_SPECTATOR && !push.res_lobby_state_push().player().has_pending_change());
     g_seen.clear();
     b.SendRaw(Fire({ 0, 1.6f, 0 }, { 0, 0, 1 }, 2).SerializeAsString());
+    b.SendRaw(Respawn().SerializeAsString());
     CHECK(NoneOf(o, Envelope::kResSnapshotPush, 600));
     CHECK(g_seen[Envelope::kResBulletPush] == 0 && g_seen[Envelope::kResSpawnPush] == 0);
     r = e.Request(Join(roomId, "erin"));
@@ -1289,6 +1330,7 @@ static void RunMatchSuite(const std::string& cfgArg)
     r = b.Request(State(ROLE_PLAYER, 2));
     CHECK(r.res_set_lobby_state().result() == ROOM_OK && r.res_set_lobby_state().you().character_id() == 2
           && !r.res_set_lobby_state().you().has_pending_change());
+    b.SendRaw(Respawn().SerializeAsString());
     CHECK(NoneOf(o, Envelope::kResSpawnPush, 500));
 
     for (Client* client : { &a, &b, &d, &o })

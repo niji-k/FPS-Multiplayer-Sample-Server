@@ -60,7 +60,8 @@ namespace fps
             member.deaths = 0;
             member.spawnedThisMatch = false;
             member.character.alive = false;
-            member.character.waitingRespawn = false;
+            member.character.awaitingRespawn = false;
+            member.character.respawnAllowedAtMs = 0;
         }
         Log() << "room " << room.id << ": STARTING";
         PublishMatchState(room, nowMs);
@@ -108,7 +109,7 @@ namespace fps
         for (Member& member : room.members)
         {
             member.character.alive = false;
-            member.character.waitingRespawn = false;
+            member.character.awaitingRespawn = false;
         }
         Log() << "room " << room.id << ": FINISHED (" << room.results.size()
               << " results)";
@@ -180,10 +181,6 @@ namespace fps
                 c.ammo = CharacterOf(c).magazine;
             }
         }
-        for (Member& member : room.members)
-            if (!member.character.alive && member.character.waitingRespawn && nowMs >= member.character.respawnAtMs)
-                Spawn(room, member, nowMs);
-
         StepBullets(room, nowMs);
 
         if (nowMs >= room.nextSnapshotMs)
@@ -225,7 +222,7 @@ namespace fps
         info.clear_pending_role();
         info.clear_pending_character_id();
         if (role != ROLE_PLAYER)
-            member.character.waitingRespawn = false;
+            member.character.awaitingRespawn = false;
         return ROOM_OK;
     }
 
@@ -234,9 +231,15 @@ namespace fps
         Member* member = room.Find(playerId);
         if (member == nullptr || room.phase != PHASE_ONGOING || member->info.role() != ROLE_PLAYER)
             return;
-        // A player with no character and no respawn coming (was a spectator): spawn now.
-        if (!member->character.alive && !member->character.waitingRespawn)
+        CharacterState& c = member->character;
+        if (c.alive || c.awaitingRespawn)
+            return; // Alive, or a dead player who respawns with ReqRespawn (U7).
+        // Was a spectator: spawn at once (A13), unless it died less than respawn_ms ago
+        // (player -> spectator -> player); then it waits for ReqRespawn like any dead player.
+        if (nowMs >= c.respawnAllowedAtMs)
             Spawn(room, *member, nowMs);
+        else
+            c.awaitingRespawn = true;
     }
 
     void Game::ApplyPending(Room& room, Member& member)
@@ -324,18 +327,20 @@ namespace fps
         if (killer != nullptr)
             ++killer->kills;
 
-        // A pending change takes effect now (A13); the respawn uses the new state.
-        const bool willRespawn = (victim->info.has_pending_change() ? victim->info.pending_role() : victim->info.role())
+        // A pending change takes effect now (A13); the respawn uses the new state. No
+        // automatic respawn: the victim sends ReqRespawn after respawn_ms (U7).
+        const bool canRespawn = (victim->info.has_pending_change() ? victim->info.pending_role() : victim->info.role())
             == ROLE_PLAYER;
-        victim->character.waitingRespawn = willRespawn;
-        victim->character.respawnAtMs = nowMs + game_.respawnMs;
+        victim->character.awaitingRespawn = canRespawn;
+        victim->character.respawnAllowedAtMs = nowMs + game_.respawnMs;
 
         Envelope push;
         ResDeathPush* death = push.mutable_res_death_push();
         death->set_room_id(room.id);
         death->set_victim_id(victimId);
         death->set_killer_id(killerId);
-        death->set_respawn_in_ms(willRespawn ? static_cast<std::uint32_t>(game_.respawnMs) : 0);
+        death->set_respawn_in_ms(canRespawn ? static_cast<std::uint32_t>(game_.respawnMs) : 0);
+        death->set_can_respawn(canRespawn);
         transport_.Publish(room.id, push);
         Log() << "room " << room.id << ": player " << victimId << " died (killer " << killerId << ")";
 
@@ -464,6 +469,28 @@ namespace fps
             return;
         c.reloading = true;
         c.reloadDoneMs = nowMs + stats.reloadMs;
+    }
+
+    void Game::OnRespawn(Room& room, std::uint32_t playerId, std::int64_t nowMs)
+    {
+        Member* member = room.Find(playerId);
+        const char* reason = nullptr;
+        if (member == nullptr)
+            return;
+        if (room.phase != PHASE_ONGOING)
+            reason = "not ONGOING";
+        else if (member->info.role() != ROLE_PLAYER)
+            reason = "not a player";
+        else if (member->character.alive)
+            reason = "alive";
+        else if (nowMs < member->character.respawnAllowedAtMs)
+            reason = "too early";
+        if (reason != nullptr)
+        {
+            Log() << "room " << room.id << ": respawn from player " << playerId << " ignored (" << reason << ")";
+            return;
+        }
+        Spawn(room, *member, nowMs);
     }
 
     // --- Bullets (S7); flight and collision are in Bullets.cpp ---

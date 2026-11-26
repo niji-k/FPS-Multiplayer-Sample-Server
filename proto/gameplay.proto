@@ -12,12 +12,16 @@
 // pitch about the local X axis (positive = looking down).
 // Player collision shape: capsule radius 0.4, height 1.8 above the feet; eye height 1.6.
 //
-// ReqMove, ReqFire and ReqReload are fire-and-forget: request_id may be 0, the server
-// never replies, and invalid ones are dropped. They are ignored unless the match is
-// ONGOING and the sender has a live character.
+// ReqMove, ReqFire, ReqReload and ReqRespawn are fire-and-forget: request_id may be 0,
+// the server never replies, and invalid ones are dropped. Move/fire/reload are ignored
+// unless the match is ONGOING and the sender has a live character.
+//
+// Respawn is manual (decision U7): a dead player sends ReqRespawn when they choose, at
+// least ResDeathPush.respawn_in_ms after death. When ONGOING begins every player spawns
+// automatically, and a spectator who becomes a player during ONGOING spawns at once.
 //
 // Pushes on the room topic during ONGOING:
-//   ResSpawnPush    a character spawned (the owner teleports its own character there)
+//   ResSpawnPush    a character spawned or respawned (the owner teleports its own character there)
 //   ResSnapshotPush living players, at game.snapshot_hz
 //   ResBulletPush   a bullet was fired (clients move it locally with the given velocity)
 //   ResHitPush      a bullet ended: hit a player, hit the map, or expired
@@ -54,7 +58,7 @@ message GameConfig {
   float bullet_speed = 2;                // m/s. Bullets fly straight, no gravity.
   uint32 bullet_lifetime_ms = 3;
   float bullet_radius = 4;
-  uint32 respawn_ms = 5;
+  uint32 respawn_ms = 5;                 // Minimum time after a death before ReqRespawn is accepted (0 = at once).
 }
 
 message PlayerState {
@@ -94,6 +98,11 @@ message ReqFire {
 // Starts a reload unless already reloading or the magazine is full.
 message ReqReload {}
 
+// Respawns the sender (ResSpawnPush) if the match is ONGOING, the sender is a player
+// (after pending changes), has no live character, and respawn_ms has passed since its
+// death. Ignored otherwise.
+message ReqRespawn {}
+
 // --- Server -> room topic ---
 
 // ONGOING only, living players only.
@@ -126,9 +135,11 @@ message ResHitPush {
   int32 hp_after = 6;    // Victim HP after the hit (0 = died); 0 when victim_id is 0.
 }
 
+// No automatic respawn: the victim sends ReqRespawn (U7).
 message ResDeathPush {
   uint32 room_id = 1;
   uint32 victim_id = 2;
   uint32 killer_id = 3;      // 0 = fell below the kill height.
-  uint32 respawn_in_ms = 4;  // 0 if the victim will not respawn (became a spectator).
+  uint32 respawn_in_ms = 4;  // Minimum wait before ReqRespawn is accepted (0 = now). 0 when can_respawn is false.
+  bool can_respawn = 5;      // False when a pending change made the victim a spectator.
 }

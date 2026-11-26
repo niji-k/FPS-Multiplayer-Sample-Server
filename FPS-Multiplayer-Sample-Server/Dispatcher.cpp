@@ -61,6 +61,7 @@ namespace fps
         case Envelope::kReqMove:
         case Envelope::kReqFire:
         case Envelope::kReqReload:
+        case Envelope::kReqRespawn:
             break;
         default:
             Log() << "unknown type " << static_cast<int>(type) << " from [" << HexId(routingId) << "]";
@@ -79,6 +80,9 @@ namespace fps
             return;
         case Envelope::kReqReload:
             rooms_.OnReload(routingId, nowMs);
+            return;
+        case Envelope::kReqRespawn:
+            rooms_.OnRespawn(routingId, nowMs);
             return;
         default:
             break;

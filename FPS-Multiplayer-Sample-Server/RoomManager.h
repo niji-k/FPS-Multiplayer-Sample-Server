@@ -39,7 +39,7 @@ namespace fps
         RoomManager(Transport& transport, const ServerConfig& config, const MapData& map);
 
         std::int64_t TickIntervalMs() const { return game_.TickIntervalMs(); }
-        // One game tick for every room (match phases, bullets, respawns, snapshots).
+        // One game tick for every room (match phases, bullets, snapshots).
         void Tick(std::int64_t nowMs);
 
         // Records activity for a routing id. Call for every message it sends.
@@ -59,6 +59,7 @@ namespace fps
         void OnMove(const std::string& routingId, const ReqMove& req, std::int64_t nowMs);
         void OnFire(const std::string& routingId, const ReqFire& req, std::int64_t nowMs);
         void OnReload(const std::string& routingId, std::int64_t nowMs);
+        void OnRespawn(const std::string& routingId, std::int64_t nowMs);
 
     private:
         struct Session
