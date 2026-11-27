@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <chrono>
 #include <iterator>
-#include <iostream>
 #include <string>
 #include <vector>
 
@@ -109,12 +108,16 @@ namespace
         return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
     }
 
+    bool IsAbsolute(const std::wstring& file)
+    {
+        return (file.size() > 1 && file[1] == L':') || (!file.empty() && (file[0] == L'\\' || file[0] == L'/'));
+    }
+
     // game.map_file: absolute, or relative to the config file's folder, else the exe's folder.
     std::wstring ResolveMapPath(const std::string& mapFile, const std::wstring& configPath)
     {
         const std::wstring file = FromUtf8(mapFile);
-        const bool absolute = (file.size() > 1 && file[1] == L':') || (!file.empty() && (file[0] == L'\\' || file[0] == L'/'));
-        if (absolute)
+        if (IsAbsolute(file))
             return file;
         const std::wstring nextToConfig = FolderOf(configPath) + file;
         return FileExists(nextToConfig) ? nextToConfig : ExeFolder() + file;
@@ -126,26 +129,46 @@ namespace
         std::vector<std::string> errors;
         const bool ok = fps::LoadMapFile(path, ToUtf8(path), map, &errors);
         for (const std::string& error : errors)
-            fps::Log() << "map error: " << error;
+            LOG_ERROR("map") << error;
         if (ok)
-            fps::Log() << "map: loaded " << ToUtf8(path) << " (" << map->boxes.size() << " boxes, "
-                       << map->spawns.size() << " spawns)";
+            LOG_INFO("map") << "loaded " << ToUtf8(path) << " (" << map->boxes.size() << " boxes, "
+                            << map->spawns.size() << " spawns)";
         return ok;
     }
 
+    // Applies log.level and log.file (S10). log.file: absolute, or relative to the config
+    // file's folder. A file that cannot be opened leaves logging on the console only.
+    void ApplyLogConfig(const fps::LogConfig& log, const std::wstring& configPath)
+    {
+        fps::LogLevel level = fps::LogLevel::Info;
+        fps::Logger::ParseLevel(log.level, &level); // The config parser only accepts valid names.
+        fps::Logger::SetLevel(level);
+        if (log.file.empty())
+            return;
+        const std::wstring file = FromUtf8(log.file);
+        const std::wstring path = IsAbsolute(file) ? file : FolderOf(configPath) + file;
+        if (fps::Logger::OpenFile(path))
+            LOG_ALWAYS("main") << "log file: " << ToUtf8(path) << " (level " << log.level << ")";
+        else
+            LOG_WARN("main") << "cannot open log file " << ToUtf8(path) << ", logging to the console only";
+    }
+
     // Reads server.cfg once (S12, A9). Never fails: problems fall back to defaults.
+    // The log settings are applied first, so every config line below already honours them.
     fps::ServerConfig LoadServerConfig(const std::wstring& path)
     {
         fps::ServerConfig config;
         std::vector<std::string> warnings;
-        if (fps::LoadConfigFile(path, ToUtf8(path), &config, &warnings))
-            fps::Log() << "config: loaded " << ToUtf8(path);
+        const bool found = fps::LoadConfigFile(path, ToUtf8(path), &config, &warnings);
+        ApplyLogConfig(config.log, path);
+        if (found)
+            LOG_INFO("cfg") << "loaded " << ToUtf8(path);
         else
-            fps::Log() << "config: " << ToUtf8(path) << " not found, using defaults";
+            LOG_WARN("cfg") << ToUtf8(path) << " not found, using defaults";
         for (const std::string& warning : warnings)
-            fps::Log() << "config warning: " << warning;
+            LOG_WARN("cfg") << warning;
         for (const std::string& line : fps::DescribeConfig(config))
-            fps::Log() << "config: " << line;
+            LOG_INFO("cfg") << line;
         return config;
     }
 }
@@ -164,8 +187,8 @@ int wmain(int argc, wchar_t** argv)
             configPath = argv[++i];
         else
         {
-            std::cerr << "Unknown or incomplete argument: " << ToUtf8(arg) << '\n'
-                      << "Usage: FPS-Multiplayer-Sample-Server.exe [--config <path to server.cfg>]\n";
+            LOG_ERROR("main") << "unknown or incomplete argument: " << ToUtf8(arg)
+                              << ". Usage: FPS-Multiplayer-Sample-Server.exe [--config <path to server.cfg>]";
             return 2;
         }
     }
@@ -173,7 +196,7 @@ int wmain(int argc, wchar_t** argv)
     fps::MapData map;
     if (!LoadMap(ResolveMapPath(config.game.mapFile, configPath), &map))
     {
-        std::cerr << "Cannot start without a valid map (game.map_file).\n";
+        LOG_ERROR("main") << "cannot start without a valid map (game.map_file)";
         return 1;
     }
 
@@ -184,7 +207,7 @@ int wmain(int argc, wchar_t** argv)
     const int pubPort = BindToFirstFreePort(publisher, kPortRangeBegin);
     if (pubPort < 0)
     {
-        std::cerr << "No free port in " << kPortRangeBegin << '-' << kPortRangeEnd << " for PUB socket.\n";
+        LOG_ERROR("net") << "no free port in " << kPortRangeBegin << '-' << kPortRangeEnd << " for the PUB socket";
         return 1;
     }
 
@@ -196,13 +219,15 @@ int wmain(int argc, wchar_t** argv)
     const int routerPort = BindToFirstFreePort(router, pubPort + 1);
     if (routerPort < 0)
     {
-        std::cerr << "No free port in " << pubPort + 1 << '-' << kPortRangeEnd << " for ROUTER socket.\n";
+        LOG_ERROR("net") << "no free port in " << pubPort + 1 << '-' << kPortRangeEnd << " for the ROUTER socket";
         return 1;
     }
 
-    std::cout << "PUB    bound on tcp://*:" << pubPort << '\n'
-              << "ROUTER bound on tcp://*:" << routerPort << '\n'
-              << "Waiting for messages..." << std::endl;
+    // Agents and tests read the ports from these two lines: keep the text after the tag
+    // ("PUB    bound on tcp://*:<port>", "ROUTER bound on tcp://*:<port>"). Always printed.
+    LOG_ALWAYS("net") << "PUB    bound on tcp://*:" << pubPort;
+    LOG_ALWAYS("net") << "ROUTER bound on tcp://*:" << routerPort;
+    LOG_ALWAYS("main") << "waiting for messages (tick " << config.game.tickHz << " Hz)";
 
     fps::Transport transport{ router, publisher };
     fps::RoomManager rooms{ transport, config, map };

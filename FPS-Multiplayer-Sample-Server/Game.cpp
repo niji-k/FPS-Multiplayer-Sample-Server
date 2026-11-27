@@ -64,7 +64,7 @@ namespace fps
             member.character.awaitingRespawn = false;
             member.character.respawnAllowedAtMs = 0;
         }
-        Log() << "room " << room.id << ": STARTING";
+        LOG_INFO("game") << "room " << room.id << ": STARTING";
         PublishMatchState(room, nowMs);
     }
 
@@ -73,7 +73,7 @@ namespace fps
         room.phase = PHASE_ONGOING;
         room.phaseEndsMs = nowMs + match_.ongoingMs;
         room.nextSnapshotMs = nowMs;
-        Log() << "room " << room.id << ": ONGOING";
+        LOG_INFO("game") << "room " << room.id << ": ONGOING";
         PublishMatchState(room, nowMs);
         for (Member& member : room.members)
             if (member.info.role() == ROLE_PLAYER)
@@ -112,8 +112,7 @@ namespace fps
             member.character.alive = false;
             member.character.awaitingRespawn = false;
         }
-        Log() << "room " << room.id << ": FINISHED (" << room.results.size()
-              << " results)";
+        LOG_INFO("game") << "room " << room.id << ": FINISHED (" << room.results.size() << " results)";
         PublishMatchState(room, nowMs);
         for (Member& member : room.members)
             ApplyPending(room, member);
@@ -255,10 +254,10 @@ namespace fps
         info.clear_has_pending_change();
         info.clear_pending_role();
         info.clear_pending_character_id();
-        Log() << "player " << info.player_id() << " in room " << room.id << ": pending change applied ("
-              << (info.role() == ROLE_PLAYER ? "player, character " + std::to_string(info.character_id())
-                                             : std::string("spectator"))
-              << ")";
+        LOG_INFO("game") << "player " << info.player_id() << " in room " << room.id << ": pending change applied ("
+                          << (info.role() == ROLE_PLAYER ? "player, character " + std::to_string(info.character_id())
+                                                         : std::string("spectator"))
+                          << ")";
 
         Envelope push;
         ResLobbyStatePush* state = push.mutable_res_lobby_state_push();
@@ -313,8 +312,9 @@ namespace fps
         spawnPush->set_room_id(room.id);
         FillPlayerState(member, spawnPush->mutable_player());
         transport_.Publish(room.id, push);
-        Log() << "room " << room.id << ": player " << member.info.player_id() << " spawned at spawn " << chosen + 1
-              << " (character " << c.characterId << ")";
+        // Debug: one line per (re)spawn.
+        LOG_DEBUG("game") << "room " << room.id << ": player " << member.info.player_id() << " spawned at spawn " << chosen + 1
+                          << " (character " << c.characterId << ")";
     }
 
     void Game::Kill(Room& room, std::uint32_t victimId, std::uint32_t killerId, std::int64_t nowMs)
@@ -344,7 +344,7 @@ namespace fps
         death->set_respawn_in_ms(canRespawn ? static_cast<std::uint32_t>(game_.respawnMs) : 0);
         death->set_can_respawn(canRespawn);
         transport_.Publish(room.id, push);
-        Log() << "room " << room.id << ": player " << victimId << " died (killer " << killerId << ")";
+        LOG_INFO("game") << "room " << room.id << ": player " << victimId << " died (killer " << killerId << ")";
 
         ApplyPending(room, *victim);
     }
@@ -429,7 +429,8 @@ namespace fps
         const Float3 eye = c.position + Float3(0.0f, kEyeHeight, 0.0f);
         if (Length(origin - eye) > kMaxFireOriginOffset)
         {
-            Log() << "room " << room.id << ": shot from player " << playerId << " dropped (origin too far from its pose)";
+            // Debug: a bad client can trigger this on every ReqFire.
+            LOG_DEBUG("game") << "room " << room.id << ": shot from player " << playerId << " dropped (origin too far from its pose)";
             return;
         }
         if (c.reloading)
@@ -489,7 +490,7 @@ namespace fps
             reason = "too early";
         if (reason != nullptr)
         {
-            Log() << "room " << room.id << ": respawn from player " << playerId << " ignored (" << reason << ")";
+            LOG_DEBUG("game") << "room " << room.id << ": respawn from player " << playerId << " ignored (" << reason << ")";
             return;
         }
         Spawn(room, *member, nowMs);

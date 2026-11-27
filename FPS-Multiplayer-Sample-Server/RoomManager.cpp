@@ -146,10 +146,10 @@ namespace fps
         leave->set_player_id(session.playerId);
         transport_.Publish(room.id, push);
 
-        Log() << "player " << session.playerId << " left room " << room.id;
+        LOG_INFO("room") << "player " << session.playerId << " left room " << room.id;
         if (room.members.empty())
         {
-            Log() << "room " << room.id << " removed (empty)";
+            LOG_INFO("room") << "room " << room.id << " removed (empty)";
             rooms_.erase(it);
         }
     }
@@ -169,7 +169,7 @@ namespace fps
         for (const std::string& routingId : idle)
         {
             Session& session = sessions_[routingId];
-            Log() << "session [" << HexId(routingId) << "] timed out (player " << session.playerId << ")";
+            LOG_INFO("room") << "session [" << HexId(routingId) << "] timed out (player " << session.playerId << ")";
             if (session.roomId != 0)
             {
                 RemoveMember(session);
@@ -214,7 +214,7 @@ namespace fps
             member.info.set_role(ROLE_SPECTATOR);
             room.members.push_back(member);
             session.roomId = room.id;
-            Log() << "player " << session.playerId << " created room " << room.id << " \"" << room.name << "\"";
+            LOG_INFO("room") << "player " << session.playerId << " created room " << room.id << " \"" << room.name << "\"";
             const std::int64_t nowMs = SteadyMs();
             game_.BeginRoom(room, nowMs); // STARTING; nobody is subscribed yet, the reply carries it.
 
@@ -265,7 +265,7 @@ namespace fps
                 *res->add_recent_chat() = message;
             game_.FillMatchState(room, SteadyMs(), res->mutable_match());
             game_.FillGameConfig(res->mutable_game());
-            Log() << "player " << session.playerId << " joined room " << room.id;
+            LOG_INFO("room") << "player " << session.playerId << " joined room " << room.id;
 
             transport_.Reply(routingId, reply);
 
@@ -326,7 +326,7 @@ namespace fps
             return;
 
         const PlayerInfo& info = member.info;
-        Log() << "player " << info.player_id() << " in room " << room.id << " is now "
+        LOG_INFO("room") << "player " << info.player_id() << " in room " << room.id << " is now "
               << (info.role() == ROLE_PLAYER ? "player, character " + std::to_string(info.character_id())
                                              : std::string("spectator"))
               << (info.has_pending_change()
@@ -365,7 +365,7 @@ namespace fps
 
         if (res->result() != CHAT_OK)
         {
-            Log() << "chat from player " << session.playerId << " rejected (" << ChatResult_Name(res->result()) << ")";
+            LOG_DEBUG("chat") << "chat from player " << session.playerId << " rejected (" << ChatResult_Name(res->result()) << ")";
             transport_.Reply(routingId, reply);
             return;
         }
@@ -389,7 +389,7 @@ namespace fps
         chatPush->set_room_id(room.id);
         *chatPush->mutable_message() = *message;
         transport_.Publish(room.id, push);
-        Log() << "chat in room " << room.id << " #" << message->seq() << " from player " << session.playerId
+        LOG_INFO("chat") << "chat in room " << room.id << " #" << message->seq() << " from player " << session.playerId
               << " (" << message->text().size() << " bytes)";
     }
 }

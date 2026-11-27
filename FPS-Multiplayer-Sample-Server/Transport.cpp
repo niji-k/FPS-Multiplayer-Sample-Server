@@ -20,7 +20,7 @@ namespace fps
             // the loop on one slow client.
             if (!router_.send(zmq::buffer(routingId), zmq::send_flags::sndmore | zmq::send_flags::dontwait))
             {
-                Log() << "reply dropped (queue full) to [" << HexId(routingId) << "]";
+                LOG_WARN("net") << "reply dropped (queue full) to [" << HexId(routingId) << "]";
                 return false;
             }
             router_.send(zmq::buffer(body), zmq::send_flags::none);
@@ -30,7 +30,7 @@ namespace fps
         {
             if (e.num() != EHOSTUNREACH)
                 throw;
-            Log() << "reply dropped (client gone) to [" << HexId(routingId) << "]";
+            LOG_WARN("net") << "reply dropped (client gone) to [" << HexId(routingId) << "]";
             return false;
         }
     }

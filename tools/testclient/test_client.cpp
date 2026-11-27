@@ -691,8 +691,29 @@ static void RunGameConfigChecks()
           && w[8].find("unknown key 'character.4.name'") != std::string::npos
           && w[11].find("test.cfg:12:") == 0);
 
+    // S10: log settings. Defaults, every level, a file path; bad levels keep the default.
+    CHECK(d.log.level == "info" && d.log.file.empty());
+    const char* levels[] = { "debug", "info", "warn", "error" };
+    for (const char* level : levels)
+    {
+        w.clear();
+        c = Parse(std::string("log.level = ") + level + "\n", &w);
+        CHECK(w.empty() && c.log.level == level);
+    }
+    w.clear();
+    c = Parse("log.file = logs/server log.txt  # comment\n", &w);
+    CHECK(w.empty() && c.log.file == "logs/server log.txt");
+    w.clear();
+    c = Parse("log.file = x.log\nlog.file =\n", &w); // Empty is allowed: back to console only.
+    CHECK(w.empty() && c.log.file.empty());
+    w.clear();
+    c = Parse("log.level = INFO\nlog.level = verbose\nlog.level =\nlog.level = warn extra\n", &w);
+    CHECK(w.size() == 4 && c.log.level == "info");
+    CHECK(w.size() == 4 && w[0].find("expected one of debug, info, warn, error") != std::string::npos
+          && w[3].find("test.cfg:4:") == 0);
+
     // Every setting is printed at startup.
-    CHECK(DescribeConfig(d).size() == 13 + 7 * kCharacterCount);
+    CHECK(DescribeConfig(d).size() == 15 + 7 * kCharacterCount);
 }
 
 static MapBox MakeBox(Float3 centre, Float3 size, float yaw, float pitch)

@@ -39,7 +39,7 @@ namespace fps
         Envelope envelope;
         if (frames.size() != 2 || !envelope.ParseFromArray(frames[1].data(), static_cast<int>(frames[1].size())))
         {
-            Log() << "malformed message from [" << HexId(routingId) << "] (" << frames.size() << " frames)";
+            LOG_WARN("net") << "malformed message from [" << HexId(routingId) << "] (" << frames.size() << " frames)";
             ReplyError(transport_, routingId, 0, ERROR_MALFORMED);
             return;
         }
@@ -64,7 +64,7 @@ namespace fps
         case Envelope::kReqRespawn:
             break;
         default:
-            Log() << "unknown type " << static_cast<int>(type) << " from [" << HexId(routingId) << "]";
+            LOG_WARN("net") << "unknown type " << static_cast<int>(type) << " from [" << HexId(routingId) << "]";
             ReplyError(transport_, routingId, requestId, ERROR_UNKNOWN_TYPE);
             return;
         }
@@ -90,10 +90,14 @@ namespace fps
 
         if (requestId == 0)
         {
-            Log() << "request_id 0 (type " << static_cast<int>(type) << ") from [" << HexId(routingId) << "]";
+            LOG_WARN("net") << "request_id 0 (type " << static_cast<int>(type) << ") from [" << HexId(routingId) << "]";
             ReplyError(transport_, routingId, 0, ERROR_BAD_REQUEST);
             return;
         }
+
+        // Debug only, and never for the gameplay requests above (they arrive per frame).
+        LOG_DEBUG("net") << "request type " << static_cast<int>(type) << " id " << requestId
+                         << " from [" << HexId(routingId) << "]";
 
         switch (type)
         {

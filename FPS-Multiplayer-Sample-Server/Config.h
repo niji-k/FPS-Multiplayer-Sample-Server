@@ -8,7 +8,8 @@
 // value). Blank lines are ignored. Spaces around keys and values are trimmed.
 // Unknown keys, lines without '=', and bad values are reported as warnings; a bad
 // value keeps its default. A later line for the same key wins.
-// Value kinds: integer (digits only), number (digits with an optional '.'), text.
+// Value kinds: integer (digits only), number (digits with an optional '.'), text,
+// choice (one of a fixed list of words, exact match).
 //
 // This file and Config.cpp use only the standard library, so the test client can
 // compile them to unit-check the parser.
@@ -73,8 +74,17 @@ namespace fps
         }
     };
 
+    // Logging (S10, A32-A39). Kept as text so this file stays free of Log.h.
+    struct LogConfig
+    {
+        std::string level = "info"; // log.level (debug | info | warn | error)
+        std::string file;           // log.file  (text, 0-1024 bytes; empty = console only;
+                                    //            relative = next to the config file)
+    };
+
     struct ServerConfig
     {
+        LogConfig log;
         ChatConfig chat;
         MatchConfig match;
         GameplayConfig game;

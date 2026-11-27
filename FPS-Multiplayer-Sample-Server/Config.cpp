@@ -5,6 +5,7 @@
 #include <functional>
 #include <locale>
 #include <sstream>
+#include <utility>
 
 namespace fps
 {
@@ -67,7 +68,7 @@ namespace fps
             return true;
         }
 
-        enum class Kind { Integer, Number, Text };
+        enum class Kind { Integer, Number, Text, Choice };
 
         struct Setting
         {
@@ -77,6 +78,7 @@ namespace fps
             double maxValue;
             std::function<void(ServerConfig&, std::int64_t, double, const std::string&)> set;
             std::function<std::string(const ServerConfig&)> get;
+            std::vector<std::string> choices; // Choice: the allowed words (exact match).
         };
 
         std::string FormatNumber(double value)
@@ -114,12 +116,28 @@ namespace fps
                      get };
         }
 
+        Setting ChoiceSetting(const std::string& key, std::vector<std::string> choices,
+                              std::function<void(ServerConfig&, const std::string&)> set,
+                              std::function<std::string(const ServerConfig&)> get)
+        {
+            return { key, Kind::Choice, 0.0, 0.0,
+                     [set](ServerConfig& c, std::int64_t, double, const std::string& s) { set(c, s); },
+                     get, std::move(choices) };
+        }
+
         // Every known setting, in the order DescribeConfig prints them.
         // New setting: a field in Config.h and one row here.
         const std::vector<Setting>& Settings()
         {
             static const std::vector<Setting> settings = [] {
                 std::vector<Setting> s;
+                s.push_back(ChoiceSetting("log.level", { "debug", "info", "warn", "error" },
+                    [](ServerConfig& c, const std::string& v) { c.log.level = v; },
+                    [](const ServerConfig& c) { return c.log.level; }));
+                s.push_back(TextSetting("log.file", 0, 1024,
+                    [](ServerConfig& c, const std::string& v) { c.log.file = v; },
+                    [](const ServerConfig& c) { return c.log.file; }));
+
                 s.push_back(IntSetting("chat.rate_limit.count", 1, 1000,
                     [](ServerConfig& c, std::int64_t v) { c.chat.rateLimitCount = static_cast<std::uint32_t>(v); },
                     [](const ServerConfig& c) { return static_cast<std::int64_t>(c.chat.rateLimitCount); }));
@@ -210,6 +228,11 @@ namespace fps
                 out << "text of " << static_cast<std::int64_t>(setting.minValue) << "-"
                     << static_cast<std::int64_t>(setting.maxValue) << " bytes";
                 break;
+            case Kind::Choice:
+                out << "one of";
+                for (std::size_t i = 0; i < setting.choices.size(); ++i)
+                    out << (i == 0 ? " " : ", ") << setting.choices[i];
+                break;
             }
             return out.str();
         }
@@ -265,6 +288,10 @@ namespace fps
             case Kind::Text:
                 ok = valueText.size() >= static_cast<std::size_t>(setting->minValue)
                     && valueText.size() <= static_cast<std::size_t>(setting->maxValue);
+                break;
+            case Kind::Choice:
+                for (const std::string& choice : setting->choices)
+                    ok = ok || valueText == choice;
                 break;
             }
             if (!ok)
