@@ -57,3 +57,11 @@ tools/testclient/*.log
 
 # Copy of config/arena.map made by tools/testclient/build.bat
 tools/testclient/arena.map
+
+# Vendored MySQL client library (S13, D21): libmysql 8.0.46 import library and DLL, committed
+# on purpose next to the server sources. Exceptions to *.lib / *.dll above.
+!FPS-Multiplayer-Sample-Server/libmysql.lib
+!FPS-Multiplayer-Sample-Server/libmysql.dll
+
+# Local DB credentials (S13, A51): never commit. Template: config/db.local.cfg.example.
+db.local.cfg

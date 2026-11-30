@@ -2,19 +2,26 @@
 
 #include "Clock.h"
 #include "Log.h"
+#include "Text.h"
 #include "Transport.h"
 #include "envelope.pb.h"
 
+#include <utility>
 #include <vector>
 
 namespace fps
 {
     namespace
     {
-        bool ValidName(const std::string& name, std::size_t maxBytes)
+        // Room names are shown to every client and logged: sanitized like chat and nicknames
+        // (control chars -> spaces, trimmed), then 1-maxBytes bytes of valid UTF-8 (D25).
+        bool NormalizeRoomName(const std::string& raw, std::size_t maxBytes, std::string* out)
         {
-            return !name.empty() && name.size() <= maxBytes
-                && name.find_first_not_of(" \t\r\n") != std::string::npos;
+            std::string name = text::Sanitize(raw);
+            if (name.empty() || name.size() > maxBytes || !text::IsValidUtf8(name))
+                return false;
+            *out = std::move(name);
+            return true;
         }
 
         Envelope MakeReply(std::uint32_t requestId)
@@ -27,8 +34,8 @@ namespace fps
 
     // --- RoomManager ---
 
-    RoomManager::RoomManager(Transport& transport, const ServerConfig& config, const MapData& map)
-        : transport_(transport), chatConfig_(config.chat),
+    RoomManager::RoomManager(Transport& transport, const ServerConfig& config, const MapData& map, AuthWorker& auth)
+        : transport_(transport), auth_(auth), chatConfig_(config.chat),
           game_(transport, config.match, config.game, map, [this] { roomListDirty_ = true; })
     {
     }
@@ -90,12 +97,11 @@ namespace fps
             game_.OnRespawn(*room, playerId, nowMs);
     }
 
+    // Room and chat handlers run only for logged-in sessions (Dispatcher gate), so the
+    // session exists (Touch) and has a player id and a nickname.
     RoomManager::Session& RoomManager::SessionFor(const std::string& routingId)
     {
-        Session& session = sessions_[routingId];
-        if (session.playerId == 0)
-            session.playerId = nextPlayerId_++;
-        return session;
+        return sessions_[routingId];
     }
 
     void RoomManager::FillRoomInfo(const Room& room, RoomInfo* out) const
@@ -170,11 +176,7 @@ namespace fps
         {
             Session& session = sessions_[routingId];
             LOG_INFO("room") << "session [" << HexId(routingId) << "] timed out (player " << session.playerId << ")";
-            if (session.roomId != 0)
-            {
-                RemoveMember(session);
-                PushRoomList();
-            }
+            LogOut(session); // Leaves the room like ReqLeaveRoom; a pending auth result is dropped later.
             sessions_.erase(routingId);
         }
     }
@@ -193,24 +195,23 @@ namespace fps
         ResCreateRoom* res = reply.mutable_res_create_room();
 
         const std::uint32_t maxPlayers = req.max_players() == 0 ? kDefaultMaxPlayers : req.max_players();
+        std::string roomName;
         if (session.roomId != 0)
             res->set_result(ROOM_ALREADY_IN_ROOM);
-        else if (!ValidName(req.room_name(), kMaxRoomNameBytes))
+        else if (!NormalizeRoomName(req.room_name(), kMaxRoomNameBytes, &roomName))
             res->set_result(ROOM_INVALID_ROOM_NAME);
-        else if (!ValidName(req.display_name(), kMaxDisplayNameBytes))
-            res->set_result(ROOM_INVALID_DISPLAY_NAME);
         else if (maxPlayers > kMaxPlayersLimit)
             res->set_result(ROOM_INVALID_MAX_PLAYERS);
         else
         {
             Room& room = rooms_[nextRoomId_];
             room.id = nextRoomId_++;
-            room.name = req.room_name();
+            room.name = std::move(roomName);
             room.maxPlayers = maxPlayers;
 
             Member member;
             member.info.set_player_id(session.playerId);
-            member.info.set_display_name(req.display_name());
+            member.info.set_display_name(session.nickname); // D2: the account's nickname, never the login ID.
             member.info.set_role(ROLE_SPECTATOR);
             room.members.push_back(member);
             session.roomId = room.id;
@@ -246,14 +247,12 @@ namespace fps
             res->set_result(ROOM_NOT_FOUND);
         else if (it->second.members.size() >= kMaxMembers)
             res->set_result(ROOM_FULL);
-        else if (!ValidName(req.display_name(), kMaxDisplayNameBytes))
-            res->set_result(ROOM_INVALID_DISPLAY_NAME);
         else
         {
             Room& room = it->second;
             Member member;
             member.info.set_player_id(session.playerId);
-            member.info.set_display_name(req.display_name());
+            member.info.set_display_name(session.nickname);
             member.info.set_role(ROLE_SPECTATOR);
             room.members.push_back(member);
             session.roomId = room.id;

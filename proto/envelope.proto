@@ -11,6 +11,8 @@
 //
 // Rules:
 //   - The payload case is the message type ID (its field number).
+//   - Before login (P8, A71) only ReqPing, ReqRegister and ReqLogin are accepted. Any
+//     other request gets error = ERROR_NOT_AUTHENTICATED and no payload.
 //   - req_* carries a request_id != 0 chosen by the client. The matching res_* echoes it.
 //     Exception: ReqMove, ReqFire, ReqReload and ReqRespawn (400-403) are fire-and-forget.
 //     Any request_id is accepted (0 is fine), they get no reply, and invalid ones are dropped.
@@ -20,7 +22,7 @@
 //
 // Field-number ranges for payload (fixed so ids stay stable as tasks add messages):
 //   1-15     envelope header fields (not payload)
-//   16-99    system  (ping, errors, heartbeat)
+//   16-99    system  (ping, errors, heartbeat; auth 20-29, auth.proto)
 //   100-199  room    (P3)
 //   200-299  chat    (P4)
 //   300-399  match   (P5)
@@ -32,6 +34,7 @@ syntax = "proto3";
 
 package fps;
 
+import "auth.proto";
 import "chat.proto";
 import "gameplay.proto";
 import "match.proto";
@@ -47,6 +50,7 @@ enum ErrorCode {
   ERROR_UNKNOWN_TYPE = 2;  // Empty or unsupported payload case.
   ERROR_BAD_REQUEST = 3;   // Parsed, but request_id is 0 (except 400-403) or the payload is invalid.
   ERROR_INTERNAL = 4;      // Server-side failure.
+  ERROR_NOT_AUTHENTICATED = 5;  // Needs login first (P8, A71). Only ping, register and login work before.
 }
 
 message Envelope {
@@ -57,6 +61,15 @@ message Envelope {
     // System 16-99
     ReqPing req_ping = 16;
     ResPing res_ping = 17;
+
+    // Auth 20-29 (auth.proto, P8)
+    ReqRegister req_register = 20;
+    ResRegister res_register = 21;
+    ReqLogin req_login = 22;
+    ResLogin res_login = 23;
+    ReqLogout req_logout = 24;
+    ResLogout res_logout = 25;
+    ResKickedPush res_kicked_push = 26;  // request_id 0, through ROUTER (per connection).
 
     // Room 100-199 (room.proto)
     ReqRoomList req_room_list = 100;

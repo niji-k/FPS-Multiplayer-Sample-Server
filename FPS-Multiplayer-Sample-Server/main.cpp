@@ -1,5 +1,7 @@
+#include "AuthWorker.h"
 #include "Clock.h"
 #include "Config.h"
+#include "Database.h"
 #include "Dispatcher.h"
 #include "Log.h"
 #include "Map.h"
@@ -153,18 +155,38 @@ namespace
             LOG_WARN("main") << "cannot open log file " << ToUtf8(path) << ", logging to the console only";
     }
 
-    // Reads server.cfg once (S12, A9). Never fails: problems fall back to defaults.
-    // The log settings are applied first, so every config line below already honours them.
-    fps::ServerConfig LoadServerConfig(const std::wstring& path)
+    // The git-ignored local settings file (S13, A51): db.local.cfg next to the config
+    // file, else next to the exe. Holds the DB credentials; the build copies
+    // config\db.local.cfg next to the exe when it exists.
+    std::wstring FindLocalConfig(const std::wstring& configPath)
+    {
+        const std::wstring nextToConfig = FolderOf(configPath) + L"db.local.cfg";
+        return FileExists(nextToConfig) ? nextToConfig : ExeFolder() + L"db.local.cfg";
+    }
+
+    // Reads server.cfg, then db.local.cfg on top of it, once (S12, A9, A51). Never fails:
+    // problems fall back to defaults. --db-name (tests) wins over both. The log settings
+    // are applied first, so every config line below already honours them.
+    fps::ServerConfig LoadServerConfig(const std::wstring& path, const std::string& dbNameOverride)
     {
         fps::ServerConfig config;
         std::vector<std::string> warnings;
         const bool found = fps::LoadConfigFile(path, ToUtf8(path), &config, &warnings);
+        const std::wstring localPath = FindLocalConfig(path);
+        const bool localFound = fps::LoadConfigFile(localPath, ToUtf8(localPath), &config, &warnings);
+        if (!dbNameOverride.empty())
+            config.db.name = dbNameOverride;
         ApplyLogConfig(config.log, path);
         if (found)
             LOG_INFO("cfg") << "loaded " << ToUtf8(path);
         else
             LOG_WARN("cfg") << ToUtf8(path) << " not found, using defaults";
+        if (localFound)
+            LOG_INFO("cfg") << "loaded " << ToUtf8(localPath);
+        else
+            LOG_WARN("cfg") << ToUtf8(localPath) << " not found (DB credentials; copy config/db.local.cfg.example)";
+        if (!dbNameOverride.empty())
+            LOG_INFO("cfg") << "db.name from --db-name: " << dbNameOverride;
         for (const std::string& warning : warnings)
             LOG_WARN("cfg") << warning;
         for (const std::string& line : fps::DescribeConfig(config))
@@ -173,30 +195,43 @@ namespace
     }
 }
 
-// Usage: FPS-Multiplayer-Sample-Server.exe [--config <path to server.cfg>]
+// Usage: FPS-Multiplayer-Sample-Server.exe [--config <path to server.cfg>] [--db-name <database>]
 // The map (game.map_file, default arena.map) is read next to the config file, else next to the exe.
+// db.local.cfg (DB credentials) is read next to the config file, else next to the exe.
+// --db-name overrides db.name (the test suites use fps_test).
 int wmain(int argc, wchar_t** argv)
 {
     GOOGLE_PROTOBUF_VERIFY_VERSION;
 
     std::wstring configPath = ExeFolder() + L"server.cfg";
+    std::string dbName;
     for (int i = 1; i < argc; ++i)
     {
         const std::wstring arg = argv[i];
         if (arg == L"--config" && i + 1 < argc)
             configPath = argv[++i];
+        else if (arg == L"--db-name" && i + 1 < argc && !std::wstring(argv[i + 1]).empty())
+            dbName = ToUtf8(argv[++i]);
         else
         {
             LOG_ERROR("main") << "unknown or incomplete argument: " << ToUtf8(arg)
-                              << ". Usage: FPS-Multiplayer-Sample-Server.exe [--config <path to server.cfg>]";
+                              << ". Usage: FPS-Multiplayer-Sample-Server.exe [--config <path to server.cfg>]"
+                              << " [--db-name <database>]";
             return 2;
         }
     }
-    const fps::ServerConfig config = LoadServerConfig(configPath);
+    const fps::ServerConfig config = LoadServerConfig(configPath, dbName);
     fps::MapData map;
     if (!LoadMap(ResolveMapPath(config.game.mapFile, configPath), &map))
     {
         LOG_ERROR("main") << "cannot start without a valid map (game.map_file)";
+        return 1;
+    }
+
+    // MySQL client library: initialized once here, before the auth worker thread uses it.
+    if (!fps::Database::InitLibrary())
+    {
+        LOG_ERROR("main") << "cannot initialize the MySQL client library (libmysql.dll)";
         return 1;
     }
 
@@ -230,7 +265,9 @@ int wmain(int argc, wchar_t** argv)
     LOG_ALWAYS("main") << "waiting for messages (tick " << config.game.tickHz << " Hz)";
 
     fps::Transport transport{ router, publisher };
-    fps::RoomManager rooms{ transport, config, map };
+    // Hashing and DB calls run on this worker thread (A73); it connects to MySQL now.
+    fps::AuthWorker auth{ config.db };
+    fps::RoomManager rooms{ transport, config, map, auth };
     fps::Dispatcher dispatcher{ transport, rooms };
 
     // Single thread: wait for a request or the next game tick (S7), handle it, run the
@@ -251,6 +288,8 @@ int wmain(int argc, wchar_t** argv)
             if (zmq::recv_multipart(router, std::back_inserter(frames), zmq::recv_flags::dontwait))
                 dispatcher.OnMessage(frames);
         }
+        // Finished register/login work from the auth worker (replies at most one wait late).
+        rooms.ProcessAuthResults();
 
         const std::int64_t nowMs = fps::SteadyMs();
         if (nowMs >= nextTickMs)

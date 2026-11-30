@@ -10,15 +10,22 @@
 //       Match loop and gameplay (S6, S7) against a server started with --config <cfg>,
 //       e.g. match.cfg here (short phases, test map match.map). About 20 s.
 //   test_client.exe --parser
-//       Config, map, collision and bullet checks only (no server). These also run first
-//       in every other mode.
+//       Config, map, collision, bullet, account-rule and PBKDF2 checks only (no server). These
+//       also run first in every other mode.
+// Auth (S14): every server mode logs its clients in first and needs MySQL. Start the server
+// with --db-name fps_test (the test database, db/test_schema.sql) and DB credentials in
+// config/db.local.cfg. Accounts are new per run (t<6 hex>_<name>) and never deleted (A57).
+// The default mode also runs the [S14] auth checks (gate, register, login, kick, logout).
 // Runs from any folder. The offline checks read server.cfg and arena.map from the current
 // folder, else from next to the exe (build.bat copies both from config\ there).
 #include "Bullets.h"
 #include "Clock.h"
 #include "Collision.h"
 #include "Config.h"
+#include "AuthRules.h"
 #include "Map.h"
+#include "Password.h"
+#include "Text.h"
 #include "envelope.pb.h"
 
 #include <zmq.hpp>
@@ -33,6 +40,14 @@
 #endif
 #include <windows.h>
 
+// winerror.h (windows.h) defines ERROR_NOT_AUTHENTICATED as 1244L; the protobuf ErrorCode
+// value of the same name is 5 (P8). Drop the macro so the enum value is used (A58).
+#ifdef ERROR_NOT_AUTHENTICATED
+#undef ERROR_NOT_AUTHENTICATED
+#endif
+static_assert(fps::ERROR_NOT_AUTHENTICATED == 5, "ErrorCode::ERROR_NOT_AUTHENTICATED must be the protobuf value");
+#include <google/protobuf/stubs/logging.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -44,6 +59,7 @@
 #include <cstdio>
 #include <iterator>
 #include <map>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -67,6 +83,43 @@ static zmq::context_t g_ctx{ 1 };
 static std::uint32_t g_nextReq = 1;
 
 static void Sleep(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// --- S14: test accounts. Every suite logs its clients in first (P8: no request works before).
+// Accounts are new per run: ID t<run>_<name>, nickname <name>-<run> (run = 6 random hex digits),
+// so runs never collide. They are written to the test database: start the server with
+// --db-name fps_test (A57). Nothing is deleted; empty it with TRUNCATE TABLE fps_test.accounts.
+static std::string g_run;
+static const char* const kTestPassword = "test pass #1"; // Spaces and '#' are fine in passwords.
+static std::string TestId(const std::string& name) { return "t" + g_run + "_" + name; }
+static std::string TestNick(const std::string& name) { return name + "-" + g_run; }
+// D23: passwords are 8-64 characters of printable ASCII 0x20-0x7E.
+static const std::string kAllSymbols = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"; // space + 32 symbols
+static const std::string kPrintable64 = "Aa0 ~!" + std::string(58, 'z');
+static const std::string kBadCharPasswords[] = { // each is 8+ bytes of valid UTF-8, so it parses
+    "password\xea\xb0\x80",      // Hangul syllable
+    "password\xf0\x9f\x98\x80",  // emoji
+    "pass\tword",                // tab
+    "pass\x7f" "word",           // DEL
+    "caf\xc3\xa9pass",           // U+00E9 (Latin-1 range letter)
+};
+static std::string Upper(std::string text)
+{
+    for (char& c : text)
+        if (c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 'a' + 'A');
+    return text;
+}
+static Envelope RegisterReq(const std::string& id, const std::string& password, const std::string& nickname)
+{
+    Envelope e; auto* r = e.mutable_req_register();
+    r->set_login_id(id); r->set_password(password); r->set_nickname(nickname); return e;
+}
+static Envelope LoginReq(const std::string& id, const std::string& password, bool kick = false)
+{
+    Envelope e; auto* r = e.mutable_req_login();
+    r->set_login_id(id); r->set_password(password); r->set_kick_existing(kick); return e;
+}
+static Envelope Logout() { Envelope e; e.mutable_req_logout(); return e; }
 
 struct Client
 {
@@ -133,17 +186,58 @@ struct Client
         std::string t; Envelope e;
         return !Push(t, e);
     }
+
+    std::string nick; // Nickname of the logged-in test account (= display_name).
+
+    // Registers (if `create`) and logs in the test account `name`. False (with a line) on failure.
+    bool LogIn(const std::string& name, bool create = true)
+    {
+        if (create)
+        {
+            const Envelope r = Request(RegisterReq(TestId(name), kTestPassword, TestNick(name)));
+            if (r.res_register().result() != AUTH_OK)
+            {
+                std::printf("  register %s: error %d, %s\n", name.c_str(), static_cast<int>(r.error()),
+                            AuthResult_Name(r.res_register().result()).c_str());
+                return false;
+            }
+        }
+        const Envelope r = Request(LoginReq(TestId(name), kTestPassword));
+        if (r.res_login().result() != AUTH_OK)
+        {
+            std::printf("  login %s: error %d, %s\n", name.c_str(), static_cast<int>(r.error()),
+                        AuthResult_Name(r.res_login().result()).c_str());
+            return false;
+        }
+        nick = r.res_login().nickname();
+        return nick == TestNick(name);
+    }
 };
 
+// Logs every client in; on failure the suite cannot run (no DB, or not the test DB).
+static bool LogInAll(std::initializer_list<std::pair<Client*, const char*>> clients)
+{
+    for (const auto& entry : clients)
+        if (!entry.first->LogIn(entry.second))
+        {
+            ++g_fail;
+            std::printf("FAIL: cannot log in test accounts. Is MySQL up, config\\db.local.cfg filled in, "
+                        "fps_test created (db\\test_schema.sql) and the server started with --db-name fps_test?\n");
+            return false;
+        }
+    return true;
+}
+
 static Envelope Ping(std::uint64_t t) { Envelope e; e.mutable_req_ping()->set_client_time_ms(t); return e; }
-static Envelope Create(const std::string& room, const std::string& name, std::uint32_t maxPlayers)
+// P8: no display name; the server uses the logged-in account's nickname.
+static Envelope Create(const std::string& room, std::uint32_t maxPlayers)
 {
     Envelope e; auto* r = e.mutable_req_create_room();
-    r->set_room_name(room); r->set_display_name(name); r->set_max_players(maxPlayers); return e;
+    r->set_room_name(room); r->set_max_players(maxPlayers); return e;
 }
-static Envelope Join(std::uint32_t id, const std::string& name)
+static Envelope Join(std::uint32_t id)
 {
-    Envelope e; auto* r = e.mutable_req_join_room(); r->set_room_id(id); r->set_display_name(name); return e;
+    Envelope e; e.mutable_req_join_room()->set_room_id(id); return e;
 }
 static Envelope Leave() { Envelope e; e.mutable_req_leave_room(); return e; }
 static Envelope State(PlayerRole role, std::uint32_t ch)
@@ -192,6 +286,189 @@ static void KeepAlive(std::initializer_list<Client*> clients)
         client->Request(Ping(1));
 }
 
+// --- S14: register, login, gate, kick, logout (D2, D19, A70-A72) ---
+static void RunAuthChecks()
+{
+    std::printf("[S14] auth\n");
+    Client x, y, z;
+    Sleep(200);
+    const std::string pw = kTestPassword;
+    Envelope r;
+
+    // Gate (A71): before login only ping, register and login. Others: ERROR_NOT_AUTHENTICATED,
+    // same request_id, no payload. Gameplay input is dropped without a reply.
+    CHECK(x.Request(Ping(5)).payload_case() == Envelope::kResPing);
+    r = x.Request(List());
+    CHECK(r.error() == ERROR_NOT_AUTHENTICATED && r.payload_case() == Envelope::PAYLOAD_NOT_SET && r.request_id() == g_nextReq - 1);
+    CHECK(x.Request(Create("Nope", 0)).error() == ERROR_NOT_AUTHENTICATED);
+    CHECK(x.Request(Join(1)).error() == ERROR_NOT_AUTHENTICATED);
+    CHECK(x.Request(Leave()).error() == ERROR_NOT_AUTHENTICATED);
+    CHECK(x.Request(State(ROLE_PLAYER, 1)).error() == ERROR_NOT_AUTHENTICATED);
+    CHECK(x.Request(Chat("hi")).error() == ERROR_NOT_AUTHENTICATED);
+    CHECK(x.Request(Logout()).error() == ERROR_NOT_AUTHENTICATED);
+    Envelope reload; reload.mutable_req_reload();
+    x.SendRaw(reload.SerializeAsString());
+    r = x.Request(Ping(6)); // The next reply is the ping's: the reload got none.
+    CHECK(r.payload_case() == Envelope::kResPing && r.res_ping().client_time_ms() == 6);
+    Envelope noId = RegisterReq(TestId("noid"), pw, TestNick("noid"));
+    CHECK(x.Request(noId, false).error() == ERROR_BAD_REQUEST); // request_id 0 is still checked first.
+
+    // Register validation (A72), answered without the DB.
+    auto reg = [&](const std::string& id, const std::string& password, const std::string& nickname) {
+        return x.Request(RegisterReq(id, password, nickname)).res_register().result();
+    };
+    const std::string okId = TestId("v"), okNick = TestNick("v");
+    CHECK(reg("abc", pw, okNick) == AUTH_INVALID_ID);                 // 3 characters
+    CHECK(reg(std::string(17, 'a'), pw, okNick) == AUTH_INVALID_ID);
+    CHECK(reg("bad-id" + g_run, pw, okNick) == AUTH_INVALID_ID);      // '-' not allowed
+    CHECK(reg("bad id" + g_run, pw, okNick) == AUTH_INVALID_ID);
+    CHECK(reg("", pw, okNick) == AUTH_INVALID_ID);
+    CHECK(reg(okId, "seven77", okNick) == AUTH_INVALID_PASSWORD);      // 7 characters
+    CHECK(reg(okId, std::string(65, 'p'), okNick) == AUTH_INVALID_PASSWORD);
+    for (const std::string& bad : kBadCharPasswords)                   // D23: printable ASCII only
+        CHECK(reg(okId, bad, okNick) == AUTH_INVALID_PASSWORD);
+    CHECK(reg(okId, pw, "") == AUTH_INVALID_NICKNAME);
+    CHECK(reg(okId, pw, " \t\x01 ") == AUTH_INVALID_NICKNAME);        // empty after sanitizing
+    CHECK(reg(okId, pw, std::string(17, 'n')) == AUTH_INVALID_NICKNAME);
+    // Invalid UTF-8 in a proto3 string fails the Envelope parse itself (ERROR_MALFORMED,
+    // request_id 0); the server's own UTF-8 check (AUTH_INVALID_NICKNAME) is a second line.
+    {
+        google::protobuf::LogSilencer quiet; // protobuf logs the bad string on both sides.
+        const char* badNicks[] = { "bad\xff", "\xc0\xaf", "\xed\xa0\x80" }; // not UTF-8, overlong, surrogate
+        for (const char* bad : badNicks)
+        {
+            r = x.Request(RegisterReq(okId, pw, bad + g_run));
+            CHECK(r.error() == ERROR_MALFORMED && r.request_id() == 0 && r.payload_case() == Envelope::PAYLOAD_NOT_SET);
+        }
+    }
+
+    // Register OK: the ID is lowercased, the nickname sanitized; 8 and 64 byte passwords.
+    const std::string xid = TestId("xavier"), xnick = TestNick("xavier");
+    CHECK(reg(Upper(xid), pw, "  " + xnick + "\t") == AUTH_OK);
+    CHECK(reg(TestId("p8"), "12345678", TestNick("p8")) == AUTH_OK);
+    CHECK(reg(TestId("p64"), std::string(64, '#'), TestNick("p64")) == AUTH_OK);
+    CHECK(reg(TestId("sym"), kAllSymbols, TestNick("sym")) == AUTH_OK); // D23: space and every symbol
+    CHECK(reg(TestId("p64b"), kPrintable64, TestNick("p64b")) == AUTH_OK);
+    const std::string hangul = "\xea\xb0\x80\xeb\x82\x98\xeb\x8b\xa4"; // 3 Hangul syllables, 9 bytes
+    CHECK(reg(TestId("ko"), pw, hangul + g_run) == AUTH_OK);         // 15 bytes of UTF-8
+    // Unique ID and nickname, ignoring case (D22). Nicknames are accent-sensitive (as_ci).
+    CHECK(reg(xid, pw, TestNick("x2")) == AUTH_ID_TAKEN);
+    CHECK(reg(Upper(xid), pw, TestNick("x3")) == AUTH_ID_TAKEN);
+    CHECK(reg(TestId("x4"), pw, Upper(xnick)) == AUTH_NICKNAME_TAKEN);
+    // D25 (R1): MySQL's duplicate message quotes the value, so an ID containing "uq_nickname"
+    // must still be reported by its key name (AUTH_ID_TAKEN, not AUTH_NICKNAME_TAKEN).
+    const std::string keyLikeId = "uq_nickname" + g_run.substr(0, 5); // 16 characters
+    CHECK(reg(keyLikeId, pw, TestNick("uq1")) == AUTH_OK);
+    CHECK(reg(keyLikeId, pw, TestNick("uq2")) == AUTH_ID_TAKEN);
+    CHECK(reg(TestId("jose"), pw, "jose-" + g_run) == AUTH_OK);
+    CHECK(reg(TestId("jose2"), pw, "jos\xc3\xa9-" + g_run) == AUTH_OK); // "josé" differs from "jose"
+    CHECK(reg(TestId("jose3"), pw, "JOS\xc3\x89-" + g_run) == AUTH_NICKNAME_TAKEN); // "JOSÉ" = "josé"
+    // Registering does not log in.
+    CHECK(x.Request(List()).error() == ERROR_NOT_AUTHENTICATED);
+
+    // Login failures. Bad formats are answered without a lookup (A52).
+    auto login = [&](Client& client, const std::string& id, const std::string& password, bool kick) {
+        return client.Request(LoginReq(id, password, kick)).res_login().result();
+    };
+    CHECK(login(x, TestId("nobody"), pw, false) == AUTH_BAD_CREDENTIALS);
+    CHECK(login(x, xid, "wrong password", false) == AUTH_BAD_CREDENTIALS);
+    CHECK(login(x, "x", pw, false) == AUTH_INVALID_ID);
+    CHECK(login(x, xid, "short", false) == AUTH_INVALID_PASSWORD);
+    for (const std::string& bad : kBadCharPasswords) // D23, answered without a lookup
+        CHECK(login(x, xid, bad, false) == AUTH_INVALID_PASSWORD);
+    {
+        Client w; // Printable passwords log in: 8 characters, all symbols, 64 mixed.
+        CHECK(login(w, TestId("p8"), "12345678", false) == AUTH_OK);
+        CHECK(w.Request(Logout()).payload_case() == Envelope::kResLogout);
+        CHECK(login(w, TestId("sym"), kAllSymbols, false) == AUTH_OK);
+        CHECK(w.Request(Logout()).payload_case() == Envelope::kResLogout);
+        CHECK(login(w, TestId("p64b"), kPrintable64, false) == AUTH_OK);
+        CHECK(w.Request(Logout()).payload_case() == Envelope::kResLogout);
+    }
+    CHECK(x.Request(List()).error() == ERROR_NOT_AUTHENTICATED);
+
+    // Login OK (ID case does not matter); the reply carries the nickname, never the ID.
+    r = x.Request(LoginReq(Upper(xid), pw));
+    CHECK(r.res_login().result() == AUTH_OK && r.res_login().nickname() == xnick);
+    CHECK(r.SerializeAsString().find(xid) == std::string::npos);
+    CHECK(x.Request(List()).payload_case() == Envelope::kResRoomList);
+    CHECK(login(x, xid, pw, false) == AUTH_ALREADY_LOGGED_IN);
+    CHECK(login(x, TestId("p8"), "12345678", false) == AUTH_ALREADY_LOGGED_IN);
+    // Registering while logged in is allowed (A54).
+    CHECK(reg(TestId("x5"), pw, TestNick("x5")) == AUTH_OK);
+
+    // z: another account, owns a room; x joins it.
+    CHECK(z.LogIn("zed"));
+    // D25 (R2): room names are sanitized like chat (control chars -> spaces, trimmed).
+    r = z.Request(Create(" \tKick\r\nRoom\x7f ", 0));
+    CHECK(r.res_create_room().result() == ROOM_OK && r.res_create_room().room().name() == "Kick  Room");
+    const std::uint32_t kickRoom = r.res_create_room().room().room_id();
+    {
+        bool listed = false;
+        const Envelope list = z.Request(List());
+        for (const RoomSummary& room : list.res_room_list().rooms())
+            listed = listed || (room.room_id() == kickRoom && room.name() == "Kick  Room");
+        CHECK(listed);
+    }
+    const std::string kickTopic = RoomTopic(kickRoom);
+    z.Subscribe(kickTopic);
+    r = x.Request(Join(kickRoom));
+    const std::uint32_t xPlayer = r.res_join_room().your_player_id();
+    CHECK(r.res_join_room().result() == ROOM_OK && xPlayer != 0);
+    Envelope push;
+    CHECK(WaitPush(z, Envelope::kResEnterRoomPush, kickTopic, push) && push.res_enter_room_push().player().display_name() == xnick);
+    CHECK(push.SerializeAsString().find(xid) == std::string::npos); // The login ID never reaches others.
+
+    // One request at a time per connection (A55): a second login while the first is with the
+    // worker gets ERROR_BAD_REQUEST at once; the first is answered after it.
+    {
+        Envelope first = LoginReq(xid, pw);
+        first.set_request_id(g_nextReq++);
+        Envelope second = LoginReq(xid, pw);
+        second.set_request_id(g_nextReq++);
+        y.SendRaw(first.SerializeAsString());
+        y.SendRaw(second.SerializeAsString());
+        const Envelope r1 = y.Recv();
+        const Envelope r2 = y.Recv();
+        CHECK(r1.request_id() == second.request_id() && r1.error() == ERROR_BAD_REQUEST);
+        // D19: online on x, so the first login asks instead of logging in.
+        CHECK(r2.request_id() == first.request_id() && r2.res_login().result() == AUTH_ALREADY_ONLINE
+              && r2.res_login().nickname().empty());
+    }
+    // A kick needs the right password; a wrong one kicks nobody.
+    CHECK(login(y, xid, "wrong password", true) == AUTH_BAD_CREDENTIALS);
+    CHECK(z.NoPush());
+    CHECK(x.Request(Ping(7)).payload_case() == Envelope::kResPing); // x got nothing but this reply.
+
+    // Kick (D19, A71): y takes over. x leaves the room like ReqLeaveRoom, gets ResKickedPush
+    // through ROUTER (request_id 0) and is logged out. y is a new player.
+    r = y.Request(LoginReq(xid, pw, true));
+    CHECK(r.res_login().result() == AUTH_OK && r.res_login().nickname() == xnick);
+    r = x.Recv();
+    CHECK(r.payload_case() == Envelope::kResKickedPush && r.request_id() == 0 && r.error() == ERROR_NONE);
+    CHECK(WaitPush(z, Envelope::kResLeaveRoomPush, kickTopic, push) && push.res_leave_room_push().player_id() == xPlayer);
+    CHECK(x.Request(List()).error() == ERROR_NOT_AUTHENTICATED);
+    r = y.Request(Join(kickRoom));
+    CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().your_player_id() != xPlayer
+          && r.res_join_room().room().players_size() == 2);
+    CHECK(WaitPush(z, Envelope::kResEnterRoomPush, kickTopic, push) && push.res_enter_room_push().player().display_name() == xnick);
+
+    // Logout: leaves the room (push), then nothing but ping/register/login works.
+    r = y.Request(Logout());
+    CHECK(r.payload_case() == Envelope::kResLogout && r.error() == ERROR_NONE);
+    CHECK(WaitPush(z, Envelope::kResLeaveRoomPush, kickTopic, push));
+    CHECK(y.Request(List()).error() == ERROR_NOT_AUTHENTICATED);
+    // The account is offline now: a plain login works on any connection; kick_existing with
+    // nobody to kick is just a login.
+    CHECK(login(x, xid, pw, false) == AUTH_OK);
+    CHECK(x.Request(Logout()).payload_case() == Envelope::kResLogout);
+    CHECK(login(y, xid, pw, true) == AUTH_OK);
+    CHECK(y.Request(Logout()).payload_case() == Envelope::kResLogout);
+    CHECK(z.Request(Leave()).res_leave_room().result() == ROOM_OK);
+    CHECK(z.Request(Logout()).payload_case() == Envelope::kResLogout);
+    z.Unsubscribe(kickTopic);
+}
+
 static void RunDefaultSuite()
 {
     Client a, b, c;
@@ -233,26 +510,29 @@ static void RunDefaultSuite()
         CHECK(r.request_id() == 9);
     }
 
+    RunAuthChecks();
+    if (!LogInAll({ { &a, "alice" }, { &b, "bob" }, { &c, "carol" } }))
+        return;
+
     std::printf("[S3/S4] rooms\n");
     a.Subscribe("R00000000");
     b.Subscribe("R00000000");
     std::string topic; Envelope push;
 
     // Validation failures.
-    CHECK(a.Request(Create("", "alice", 0)).res_create_room().result() == ROOM_INVALID_ROOM_NAME);
-    CHECK(a.Request(Create("   ", "alice", 0)).res_create_room().result() == ROOM_INVALID_ROOM_NAME);
-    CHECK(a.Request(Create(std::string(33, 'x'), "alice", 0)).res_create_room().result() == ROOM_INVALID_ROOM_NAME);
-    CHECK(a.Request(Create("Alpha", "", 0)).res_create_room().result() == ROOM_INVALID_DISPLAY_NAME);
-    CHECK(a.Request(Create("Alpha", std::string(17, 'n'), 0)).res_create_room().result() == ROOM_INVALID_DISPLAY_NAME);
-    CHECK(a.Request(Create("Alpha", "alice", 17)).res_create_room().result() == ROOM_INVALID_MAX_PLAYERS);
+    CHECK(a.Request(Create("", 0)).res_create_room().result() == ROOM_INVALID_ROOM_NAME);
+    CHECK(a.Request(Create("   ", 0)).res_create_room().result() == ROOM_INVALID_ROOM_NAME);
+    CHECK(a.Request(Create("\t\r\n \x01\x7f", 0)).res_create_room().result() == ROOM_INVALID_ROOM_NAME); // D25: empty after sanitizing
+    CHECK(a.Request(Create(std::string(33, 'x'), 0)).res_create_room().result() == ROOM_INVALID_ROOM_NAME);
+    CHECK(a.Request(Create("Alpha", 17)).res_create_room().result() == ROOM_INVALID_MAX_PLAYERS);
     CHECK(a.NoPush());
-    CHECK(c.Request(Join(999, "carol")).res_join_room().result() == ROOM_NOT_FOUND);
+    CHECK(c.Request(Join(999)).res_join_room().result() == ROOM_NOT_FOUND);
     CHECK(c.Request(Leave()).res_leave_room().result() == ROOM_NOT_IN_ROOM);
     CHECK(c.Request(State(ROLE_PLAYER, 1)).res_set_lobby_state().result() == ROOM_NOT_IN_ROOM);
     CHECK(c.Request(List()).res_room_list().rooms_size() == 0);
 
     // A creates "Alpha" with max_players 1.
-    Envelope r = a.Request(Create("Alpha", "alice", 1));
+    Envelope r = a.Request(Create("Alpha", 1));
     const ResCreateRoom& cr = r.res_create_room();
     CHECK(cr.result() == ROOM_OK);
     const std::uint32_t roomId = cr.room().room_id();
@@ -273,7 +553,7 @@ static void RunDefaultSuite()
           && cr.game().characters(1).magazine() == 6 && cr.game().characters(1).damage() == 35);
     CHECK(a.Push(topic, push) && topic == "R00000000" && push.res_room_list_push().rooms_size() == 1);
     CHECK(b.Push(topic, push) && push.res_room_list_push().rooms(0).member_count() == 1);
-    CHECK(a.Request(Create("Beta", "alice", 0)).res_create_room().result() == ROOM_ALREADY_IN_ROOM);
+    CHECK(a.Request(Create("Beta", 0)).res_create_room().result() == ROOM_ALREADY_IN_ROOM);
 
     char roomTopic[16];
     std::snprintf(roomTopic, sizeof roomTopic, "R%08x", roomId);
@@ -281,7 +561,7 @@ static void RunDefaultSuite()
     b.Subscribe(roomTopic);
 
     // B joins.
-    r = b.Request(Join(roomId, "bob"));
+    r = b.Request(Join(roomId));
     CHECK(r.res_join_room().result() == ROOM_OK);
     const std::uint32_t bobId = r.res_join_room().your_player_id();
     CHECK(bobId != 0 && bobId != aliceId);
@@ -292,9 +572,9 @@ static void RunDefaultSuite()
     CHECK(r.res_join_room().game().characters_size() == 3);
     CHECK(a.Push(topic, push) && topic == roomTopic && push.payload_case() == Envelope::kResEnterRoomPush
           && push.res_enter_room_push().player().player_id() == bobId
-          && push.res_enter_room_push().player().display_name() == "bob");
+          && push.res_enter_room_push().player().display_name() == b.nick);
     CHECK(a.Push(topic, push) && topic == "R00000000" && push.res_room_list_push().rooms(0).member_count() == 2);
-    CHECK(b.Request(Join(roomId, "bob")).res_join_room().result() == ROOM_ALREADY_IN_ROOM);
+    CHECK(b.Request(Join(roomId)).res_join_room().result() == ROOM_ALREADY_IN_ROOM);
     // B was subscribed before joining, so it also got its own enter push, then the list push.
     CHECK(b.Push(topic, push) && push.res_enter_room_push().player().player_id() == bobId);
     CHECK(b.Push(topic, push) && topic == "R00000000");
@@ -347,10 +627,10 @@ static void RunDefaultSuite()
     CHECK(a.Request(Leave()).res_leave_room().result() == ROOM_OK);
     CHECK(b.Push(topic, push) && topic == "R00000000" && push.res_room_list_push().rooms_size() == 0);
     CHECK(c.Request(List()).res_room_list().rooms_size() == 0);
-    CHECK(c.Request(Join(roomId, "carol")).res_join_room().result() == ROOM_NOT_FOUND);
+    CHECK(c.Request(Join(roomId)).res_join_room().result() == ROOM_NOT_FOUND);
 
     // Ids are not reused: a new room gets a new id; the same connection keeps its player id.
-    r = a.Request(Create("Gamma", "alice2", 0));
+    r = a.Request(Create("Gamma", 0));
     CHECK(r.res_create_room().room().room_id() > roomId);
     CHECK(r.res_create_room().your_player_id() == aliceId);
     CHECK(r.res_create_room().room().max_players() == 8);
@@ -366,12 +646,12 @@ static void RunDefaultSuite()
 
     CHECK(c.Request(Chat("hi")).res_chat().result() == CHAT_NOT_IN_ROOM);
 
-    r = a.Request(Create("Chat", "alice", 0));
+    r = a.Request(Create("Chat", 0));
     const std::uint32_t chatRoom = r.res_create_room().room().room_id();
     const std::string chatTopic = RoomTopic(chatRoom);
     a.Subscribe(chatTopic);
     b.Subscribe(chatTopic);
-    r = b.Request(Join(chatRoom, "bob"));
+    r = b.Request(Join(chatRoom));
     CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().recent_chat_size() == 0);
     Drain(a); Drain(b);
 
@@ -379,7 +659,7 @@ static void RunDefaultSuite()
     r = a.Request(Chat("  hello  "));
     CHECK(r.res_chat().result() == CHAT_OK);
     CHECK(r.res_chat().message().seq() == 1 && r.res_chat().message().text() == "hello");
-    CHECK(r.res_chat().message().player_id() == aliceId && r.res_chat().message().display_name() == "alice");
+    CHECK(r.res_chat().message().player_id() == aliceId && r.res_chat().message().display_name() == a.nick);
     CHECK(r.res_chat().message().sent_at_ms() > 0);
     CHECK(WaitPush(a, Envelope::kResChatPush, chatTopic, push) && push.res_chat_push().room_id() == chatRoom
           && push.res_chat_push().message().seq() == 1 && push.res_chat_push().message().text() == "hello");
@@ -389,7 +669,7 @@ static void RunDefaultSuite()
     // Seq increases per room, across senders; pushes arrive in seq order.
     r = b.Request(Chat("hi alice"));
     CHECK(r.res_chat().result() == CHAT_OK && r.res_chat().message().seq() == 2
-          && r.res_chat().message().display_name() == "bob");
+          && r.res_chat().message().display_name() == b.nick);
     CHECK(a.Request(Chat("third")).res_chat().message().seq() == 3);
     CHECK(WaitPush(b, Envelope::kResChatPush, chatTopic, push) && push.res_chat_push().message().seq() == 2);
     CHECK(WaitPush(b, Envelope::kResChatPush, chatTopic, push) && push.res_chat_push().message().seq() == 3);
@@ -417,7 +697,7 @@ static void RunDefaultSuite()
 
     // History on join: carol sees seq 1..6, oldest first.
     c.Subscribe(chatTopic);
-    r = c.Request(Join(chatRoom, "carol"));
+    r = c.Request(Join(chatRoom));
     const std::uint32_t carolId = r.res_join_room().your_player_id();
     CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().recent_chat_size() == 6);
     CHECK(r.res_join_room().recent_chat_size() == 6 && r.res_join_room().recent_chat(0).seq() == 1 && r.res_join_room().recent_chat(0).text() == "hello");
@@ -440,7 +720,7 @@ static void RunDefaultSuite()
     CHECK(carolPushes == 5);
     // Leaving and rejoining does not reset the window.
     CHECK(c.Request(Leave()).res_leave_room().result() == ROOM_OK);
-    CHECK(c.Request(Join(chatRoom, "carol")).res_join_room().result() == ROOM_OK);
+    CHECK(c.Request(Join(chatRoom)).res_join_room().result() == ROOM_OK);
     CHECK(c.Request(Chat("rejoined")).res_chat().result() == CHAT_RATE_LIMITED);
     // After the window slides, carol can chat again.
     const long long waitMs = 5100 - MsSince(limitedAt);
@@ -457,7 +737,8 @@ static void RunDefaultSuite()
         for (int i = 0; i < 5; ++i)
         {
             extras.emplace_back(new Client());
-            CHECK(extras.back()->Request(Join(chatRoom, "extra" + std::to_string(i))).res_join_room().result() == ROOM_OK);
+            CHECK(extras.back()->LogIn("extra" + std::to_string(i)));
+            CHECK(extras.back()->Request(Join(chatRoom)).res_join_room().result() == ROOM_OK);
         }
         bool allOk = true;
         for (auto& extra : extras)
@@ -465,7 +746,7 @@ static void RunDefaultSuite()
                 allOk = extra->Request(Chat("fill")).res_chat().result() == CHAT_OK && allOk;
         CHECK(allOk); // seq 14..38
         CHECK(c.Request(Leave()).res_leave_room().result() == ROOM_OK);
-        r = c.Request(Join(chatRoom, "carol"));
+        r = c.Request(Join(chatRoom));
         const ResJoinRoom& jr = r.res_join_room();
         CHECK(jr.result() == ROOM_OK && jr.recent_chat_size() == 20);
         CHECK(jr.recent_chat_size() == 20 && jr.recent_chat(0).seq() == 19 && jr.recent_chat(19).seq() == 38);
@@ -483,12 +764,12 @@ static void RunDefaultSuite()
     CHECK(a.Request(Leave()).res_leave_room().result() == ROOM_OK);
     CHECK(b.Request(Leave()).res_leave_room().result() == ROOM_OK);
     CHECK(c.Request(Leave()).res_leave_room().result() == ROOM_OK);
-    CHECK(c.Request(Join(chatRoom, "carol")).res_join_room().result() == ROOM_NOT_FOUND);
+    CHECK(c.Request(Join(chatRoom)).res_join_room().result() == ROOM_NOT_FOUND);
     CHECK(c.Request(Chat("anyone?")).res_chat().result() == CHAT_NOT_IN_ROOM);
-    r = a.Request(Create("Chat", "alice", 0));
+    r = a.Request(Create("Chat", 0));
     const std::uint32_t chatRoom2 = r.res_create_room().room().room_id();
     CHECK(chatRoom2 != chatRoom);
-    r = b.Request(Join(chatRoom2, "bob"));
+    r = b.Request(Join(chatRoom2));
     CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().recent_chat_size() == 0);
     CHECK(a.Request(Chat("fresh")).res_chat().message().seq() == 1);
     CHECK(a.Request(Leave()).res_leave_room().result() == ROOM_OK);
@@ -500,14 +781,15 @@ static void RunDefaultSuite()
     std::printf("[S9] idle timeout (about 10 s)\n");
     {
         Client d;
-        r = d.Request(Create("Ghost", "dave", 0));
+        CHECK(d.LogIn("dave"));
+        r = d.Request(Create("Ghost", 0));
         const std::uint32_t ghostRoom = r.res_create_room().room().room_id();
         const std::uint32_t daveId = r.res_create_room().your_player_id();
         const auto daveLastSeen = std::chrono::steady_clock::now();
         const std::string ghostTopic = RoomTopic(ghostRoom);
         a.Subscribe(ghostTopic);
         a.Subscribe("R00000000");
-        CHECK(a.Request(Join(ghostRoom, "alice")).res_join_room().result() == ROOM_OK);
+        CHECK(a.Request(Join(ghostRoom)).res_join_room().result() == ROOM_OK);
         Drain(a);
 
         // Dave goes silent. Alice keeps pinging, like the real client (every 2 s).
@@ -540,9 +822,13 @@ static void RunDefaultSuite()
         // Alice (active) stayed; the room is hers alone now.
         r = a.Request(List());
         CHECK(r.res_room_list().rooms_size() == 1 && r.res_room_list().rooms(0).member_count() == 1);
-        // Dave's session was freed: talking again makes a new player with no room.
+        // Dave's session was freed and logged out (S14, A71): requests need a login again. The
+        // account is offline, so the login needs no kick, and it gets a new player id.
+        r = d.Request(Chat("am I here?"));
+        CHECK(r.error() == ERROR_NOT_AUTHENTICATED && r.payload_case() == Envelope::PAYLOAD_NOT_SET);
+        CHECK(d.LogIn("dave", false));
         CHECK(d.Request(Chat("am I here?")).res_chat().result() == CHAT_NOT_IN_ROOM);
-        r = d.Request(Create("Ghost2", "dave", 0));
+        r = d.Request(Create("Ghost2", 0));
         CHECK(r.res_create_room().result() == ROOM_OK && r.res_create_room().your_player_id() != daveId);
         CHECK(d.Request(Leave()).res_leave_room().result() == ROOM_OK);
         CHECK(a.Request(Leave()).res_leave_room().result() == ROOM_OK);
@@ -712,8 +998,112 @@ static void RunGameConfigChecks()
     CHECK(w.size() == 4 && w[0].find("expected one of debug, info, warn, error") != std::string::npos
           && w[3].find("test.cfg:4:") == 0);
 
+    // S13: db settings. Defaults; db.password is raw ('#' kept) and never printed (A51).
+    CHECK(d.db.host == "127.0.0.1" && d.db.port == 3306 && d.db.user.empty() && d.db.password.empty() && d.db.name == "fps");
+    w.clear();
+    c = Parse("db.host = db.example  # comment\ndb.port = 3307\ndb.user = game\ndb.password =  p#ss word # not a comment  \n"
+              "db.name = fps_test\n# db.password = commented out\n", &w);
+    CHECK(w.empty() && c.db.host == "db.example" && c.db.port == 3307 && c.db.user == "game"
+          && c.db.password == "p#ss word # not a comment" && c.db.name == "fps_test");
+    bool hidden = true, shown = false;
+    for (const std::string& line : DescribeConfig(c))
+    {
+        hidden = hidden && line.find("p#ss") == std::string::npos;
+        shown = shown || line == "db.password = (set)";
+    }
+    CHECK(hidden && shown);
+    bool empty = false;
+    for (const std::string& line : DescribeConfig(d))
+        empty = empty || line == "db.password = (empty)";
+    CHECK(empty);
+    w.clear();
+    c = Parse("db.port = 0\ndb.port = 65536\ndb.name =\ndb.host =\ndb.password = " + std::string(257, 's') + "\n", &w);
+    CHECK(w.size() == 5 && c.db.port == 3306 && c.db.name == "fps" && c.db.host == "127.0.0.1" && c.db.password.empty());
+    CHECK(w.size() == 5 && w[4].find("(hidden)") != std::string::npos && w[4].find("sss") == std::string::npos);
+    w.clear();
+    c = Parse("db.password = first\ndb.password =\n", &w); // A later empty value wins.
+    CHECK(w.empty() && c.db.password.empty());
+
     // Every setting is printed at startup.
-    CHECK(DescribeConfig(d).size() == 15 + 7 * kCharacterCount);
+    CHECK(DescribeConfig(d).size() == 20 + 7 * kCharacterCount);
+}
+
+// --- S13/S14: account rules, UTF-8, PBKDF2 (no server needed) ---
+
+static std::string Hex(const unsigned char* bytes, std::size_t count)
+{
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        out += digits[bytes[i] >> 4];
+        out += digits[bytes[i] & 0x0F];
+    }
+    return out;
+}
+
+static void RunAuthRuleChecks()
+{
+    std::printf("[S13/S14] account rules and hashing\n");
+    std::string out;
+    // Login IDs (A72): 4-16 of a-z 0-9 _, lowercased first.
+    CHECK(auth::NormalizeLoginId("Abc_09", &out) && out == "abc_09");
+    CHECK(auth::NormalizeLoginId("abcd", &out) && auth::NormalizeLoginId(std::string(16, 'z'), &out));
+    const char* badIds[] = { "", "abc", "abc-d", "abc d", "abc.d", "\xc3\xa9t\xc3\xa9", "abcd\n" };
+    bool allBad = true;
+    for (const char* id : badIds)
+        allBad = allBad && !auth::NormalizeLoginId(id, &out);
+    CHECK(allBad && !auth::NormalizeLoginId(std::string(17, 'a'), &out));
+    // Passwords (D23): 8-64 characters of printable ASCII 0x20-0x7E.
+    CHECK(auth::ValidPassword("12345678") && auth::ValidPassword(std::string(64, '~')) && auth::ValidPassword(std::string(8, ' ')));
+    CHECK(auth::ValidPassword(kAllSymbols) && kAllSymbols.size() == 33 && auth::ValidPassword(kPrintable64) && kPrintable64.size() == 64);
+    CHECK(!auth::ValidPassword(std::string(64, '\0')) && !auth::ValidPassword("p\xc3\xa4ss w#rd") && !auth::ValidPassword("1234567\x1f"));
+    {
+        bool allBadRejected = true;
+        for (const std::string& bad : kBadCharPasswords)
+            allBadRejected = allBadRejected && !auth::ValidPassword(bad);
+        CHECK(allBadRejected);
+    }
+    CHECK(!auth::ValidPassword("1234567") && !auth::ValidPassword(std::string(65, 'x')) && !auth::ValidPassword(""));
+    // Nicknames: sanitized like chat, then 1-16 bytes of valid UTF-8.
+    CHECK(auth::NormalizeNickname("  a\tb\x01" "c  ", &out) && out == "a b c");
+    CHECK(auth::NormalizeNickname(std::string(16, 'n'), &out) && !auth::NormalizeNickname(std::string(17, 'n'), &out));
+    CHECK(auth::NormalizeNickname("\xea\xb0\x80\xea\xb0\x80\xea\xb0\x80\xea\xb0\x80\xea\xb0\x80x", &out)); // 16 bytes
+    CHECK(!auth::NormalizeNickname("\xea\xb0\x80\xea\xb0\x80\xea\xb0\x80\xea\xb0\x80\xea\xb0\x80xy", &out)); // 17
+    CHECK(!auth::NormalizeNickname("", &out) && !auth::NormalizeNickname(" \t\r\n\x7f ", &out));
+    // UTF-8 (strict).
+    CHECK(text::IsValidUtf8("") && text::IsValidUtf8("plain") && text::IsValidUtf8("\xc3\xa9\xea\xb0\x80\xf0\x9f\x98\x80"));
+    CHECK(text::IsValidUtf8("\xf4\x8f\xbf\xbf")); // U+10FFFF
+    const char* badUtf8[] = { "\x80", "\xc3", "\xc0\x80", "\xc1\xbf", "\xe0\x80\x80", "\xed\xa0\x80", "\xf0\x80\x80\x80",
+                              "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "\xff", "a\xe2\x82", "\xe2\x28\xa1" };
+    bool allInvalid = true;
+    for (const char* bytes : badUtf8)
+        allInvalid = allInvalid && !text::IsValidUtf8(bytes);
+    CHECK(allInvalid);
+    CHECK(text::Sanitize("\x01 x \x7f") == "x" && text::Sanitize("   ").empty());
+
+    // PBKDF2-HMAC-SHA256 known answers (RFC 7914 section 11 and the common "password"/"salt" set).
+    unsigned char key[64];
+    const unsigned char* salt = reinterpret_cast<const unsigned char*>("salt");
+    CHECK(password::DeriveKey("password", salt, 4, 1, key, 32)
+          && Hex(key, 32) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    CHECK(password::DeriveKey("password", salt, 4, 4096, key, 32)
+          && Hex(key, 32) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+    CHECK(password::DeriveKey("passwd", salt, 4, 1, key, 64)
+          && Hex(key, 64) == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+                             "49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783");
+    CHECK(!password::DeriveKey("password", salt, 4, 0, key, 32)); // 0 iterations is refused.
+    // Salts are random; equality is exact.
+    unsigned char s1[password::kSaltBytes], s2[password::kSaltBytes];
+    CHECK(password::RandomBytes(s1, sizeof s1) && password::RandomBytes(s2, sizeof s2) && !password::ConstantTimeEqual(s1, s2, sizeof s1));
+    CHECK(password::ConstantTimeEqual(s1, s1, sizeof s1));
+    // Cost of one hash at the stored iteration count (A73): the worker does one or two per request.
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(password::DeriveKey("password", s1, sizeof s1, password::kIterations, key, password::kHashBytes));
+    std::printf("  PBKDF2 %u iterations: %lld ms\n", password::kIterations, MsSince(start));
+    std::string secret = "secret";
+    password::Wipe(secret);
+    CHECK(secret.empty());
 }
 
 static MapBox MakeBox(Float3 centre, Float3 size, float yaw, float pitch)
@@ -1061,9 +1451,12 @@ static void RunMatchSuite(const std::string& cfgArg)
     g_lastKeepAlive = std::chrono::steady_clock::now();
     Sleep(200);
     Envelope r, push;
+    // Log in before the room exists: STARTING (4 s) is for the lobby steps below.
+    if (!LogInAll({ { &a, "alice" }, { &b, "bob" }, { &c, "carol" }, { &d, "dave" }, { &o, "olive" }, { &e, "erin" } }))
+        return;
 
     // --- STARTING ---
-    r = a.Request(Create("Match", "alice", 3));
+    r = a.Request(Create("Match", 3));
     const ResCreateRoom cr = r.res_create_room();
     const auto createdAt = std::chrono::steady_clock::now();
     CHECK(cr.result() == ROOM_OK);
@@ -1084,18 +1477,18 @@ static void RunMatchSuite(const std::string& cfgArg)
     b.Subscribe(topic);
     c.Subscribe(topic);
     d.Subscribe(topic);
-    r = b.Request(Join(roomId, "bob"));
+    r = b.Request(Join(roomId));
     const std::uint32_t bobId = r.res_join_room().your_player_id();
     CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().match().phase() == PHASE_STARTING
           && r.res_join_room().game().characters_size() == 3);
     CHECK(StampOk(r.res_join_room().match()));
-    r = c.Request(Join(roomId, "carol"));
+    r = c.Request(Join(roomId));
     const std::uint32_t carolId = r.res_join_room().your_player_id();
     CHECK(StampOk(r.res_join_room().match()));
-    r = d.Request(Join(roomId, "dave"));
+    r = d.Request(Join(roomId));
     const std::uint32_t daveId = r.res_join_room().your_player_id();
     CHECK(StampOk(r.res_join_room().match()));
-    r = o.Request(Join(roomId, "olive"));
+    r = o.Request(Join(roomId));
     CHECK(r.res_join_room().result() == ROOM_OK && StampOk(r.res_join_room().match()));
     CHECK(carolId != 0 && daveId != 0);
 
@@ -1340,7 +1733,7 @@ static void RunMatchSuite(const std::string& cfgArg)
     CHECK(r.res_set_lobby_state().result() == ROOM_OK);
     CHECK(Expect(o, Envelope::kResSpawnPush, 1000, push, [&](const Envelope& x) { return x.res_spawn_push().player().player_id() == daveId; }));
     // A late joiner sees the running match.
-    r = e.Request(Join(roomId, "erin"));
+    r = e.Request(Join(roomId));
     CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().match().phase() == PHASE_ONGOING
           && r.res_join_room().match().remaining_ms() < mc.ongoingMs && r.res_join_room().game().characters_size() == 3);
     CHECK(StampOk(r.res_join_room().match()));
@@ -1361,7 +1754,7 @@ static void RunMatchSuite(const std::string& cfgArg)
         const MatchResultEntry& r0 = finished.results(0);
         const MatchResultEntry& r1 = finished.results(1);
         const MatchResultEntry& r2 = finished.results(2);
-        CHECK(r0.player_id() == aliceId && r0.display_name() == "alice" && r0.kills() == 1 && r0.deaths() == 1
+        CHECK(r0.player_id() == aliceId && r0.display_name() == a.nick && r0.kills() == 1 && r0.deaths() == 1
               && r0.character_id() == 1 && r0.score() == 0 && r0.rank() == 0);
         CHECK(r1.player_id() == daveId && r1.kills() == 0 && r1.deaths() == 0 && r1.character_id() == 1);
         CHECK(r2.player_id() == bobId && r2.kills() == 0 && r2.deaths() == 1 && r2.character_id() == 3);
@@ -1373,7 +1766,7 @@ static void RunMatchSuite(const std::string& cfgArg)
     b.SendRaw(Respawn().SerializeAsString());
     CHECK(NoneOf(o, Envelope::kResSnapshotPush, 600));
     CHECK(g_seen[Envelope::kResBulletPush] == 0 && g_seen[Envelope::kResSpawnPush] == 0);
-    r = e.Request(Join(roomId, "erin"));
+    r = e.Request(Join(roomId));
     CHECK(r.res_join_room().match().phase() == PHASE_FINISHED && r.res_join_room().match().results_size() == 3);
     CHECK(StampOk(r.res_join_room().match())); // A join reply during FINISHED is stamped when built, after the push.
     CHECK(e.Request(Leave()).res_leave_room().result() == ROOM_OK);
@@ -1403,7 +1796,9 @@ static void RunLimitsSuite(std::uint32_t count, std::int64_t windowMs, std::uint
     std::printf("[S12] custom limits: count %u, window %lld ms, history %u\n", count, static_cast<long long>(windowMs), history);
     Client a;
     Sleep(200);
-    Envelope r = a.Request(Create("Limits", "alice", 0));
+    if (!LogInAll({ { &a, "alice" } }))
+        return;
+    Envelope r = a.Request(Create("Limits", 0));
     CHECK(r.res_create_room().result() == ROOM_OK);
     const std::uint32_t roomId = r.res_create_room().room().room_id();
 
@@ -1437,13 +1832,15 @@ static void RunLimitsSuite(std::uint32_t count, std::int64_t windowMs, std::uint
     {
         extras.emplace_back(new Client());
         Client& extra = *extras.back();
-        CHECK(extra.Request(Join(roomId, "extra")).res_join_room().result() == ROOM_OK);
+        CHECK(extra.LogIn("extra" + std::to_string(extras.size())));
+        CHECK(extra.Request(Join(roomId)).res_join_room().result() == ROOM_OK);
         for (std::uint32_t i = 0; i < count && sent < history + 2; ++i)
             allOk = extra.Request(Chat("msg " + std::to_string(++sent))).res_chat().result() == CHAT_OK && allOk;
     }
     CHECK(allOk);
     Client joiner;
-    r = joiner.Request(Join(roomId, "joiner"));
+    CHECK(joiner.LogIn("joiner"));
+    r = joiner.Request(Join(roomId));
     const ResJoinRoom& jr = r.res_join_room();
     CHECK(jr.result() == ROOM_OK && jr.recent_chat_size() == static_cast<int>(history));
     if (history > 0)
@@ -1475,6 +1872,7 @@ int main(int argc, char** argv)
     RunGameConfigChecks();
     RunMapChecks();
     RunCollisionChecks();
+    RunAuthRuleChecks();
     if (argc == 2 && std::string(argv[1]) == "--parser")
     {
         std::printf("passed %d, failed %d\n", g_pass, g_fail);
@@ -1484,6 +1882,13 @@ int main(int argc, char** argv)
     const bool match = argc == 5 && std::string(argv[3]) == "--match";
     if (argc != 3 && !limits && !match)
         return Usage();
+    {
+        std::random_device random;
+        char tag[8];
+        std::snprintf(tag, sizeof tag, "%06x", random() & 0xFFFFFFu);
+        g_run = tag;
+        std::printf("test accounts: t%s_<name> (server must use --db-name fps_test)\n", tag);
+    }
     g_pub = std::string("tcp://127.0.0.1:") + argv[1];
     g_router = std::string("tcp://127.0.0.1:") + argv[2];
 

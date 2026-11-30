@@ -79,6 +79,7 @@ namespace fps
             std::function<void(ServerConfig&, std::int64_t, double, const std::string&)> set;
             std::function<std::string(const ServerConfig&)> get;
             std::vector<std::string> choices; // Choice: the allowed words (exact match).
+            bool secret = false; // Raw value ('#' is not a comment) and never printed (A51).
         };
 
         std::string FormatNumber(double value)
@@ -116,6 +117,16 @@ namespace fps
                      get };
         }
 
+        // A password: raw value, never printed.
+        Setting SecretSetting(const std::string& key, std::size_t maxBytes,
+                              std::function<void(ServerConfig&, const std::string&)> set,
+                              std::function<std::string(const ServerConfig&)> get)
+        {
+            Setting setting = TextSetting(key, 0, maxBytes, std::move(set), std::move(get));
+            setting.secret = true;
+            return setting;
+        }
+
         Setting ChoiceSetting(const std::string& key, std::vector<std::string> choices,
                               std::function<void(ServerConfig&, const std::string&)> set,
                               std::function<std::string(const ServerConfig&)> get)
@@ -137,6 +148,22 @@ namespace fps
                 s.push_back(TextSetting("log.file", 0, 1024,
                     [](ServerConfig& c, const std::string& v) { c.log.file = v; },
                     [](const ServerConfig& c) { return c.log.file; }));
+
+                s.push_back(TextSetting("db.host", 1, 255,
+                    [](ServerConfig& c, const std::string& v) { c.db.host = v; },
+                    [](const ServerConfig& c) { return c.db.host; }));
+                s.push_back(IntSetting("db.port", 1, 65535,
+                    [](ServerConfig& c, std::int64_t v) { c.db.port = static_cast<std::uint32_t>(v); },
+                    [](const ServerConfig& c) { return static_cast<std::int64_t>(c.db.port); }));
+                s.push_back(TextSetting("db.user", 0, 64,
+                    [](ServerConfig& c, const std::string& v) { c.db.user = v; },
+                    [](const ServerConfig& c) { return c.db.user; }));
+                s.push_back(SecretSetting("db.password", 256,
+                    [](ServerConfig& c, const std::string& v) { c.db.password = v; },
+                    [](const ServerConfig& c) { return c.db.password; }));
+                s.push_back(TextSetting("db.name", 1, 64,
+                    [](ServerConfig& c, const std::string& v) { c.db.name = v; },
+                    [](const ServerConfig& c) { return c.db.name; }));
 
                 s.push_back(IntSetting("chat.rate_limit.count", 1, 1000,
                     [](ServerConfig& c, std::int64_t v) { c.chat.rateLimitCount = static_cast<std::uint32_t>(v); },
@@ -246,6 +273,7 @@ namespace fps
         while (std::getline(in, line))
         {
             ++lineNumber;
+            const std::string rawLine = line; // For secret settings: '#' is part of the value.
             const std::size_t hash = line.find('#');
             if (hash != std::string::npos)
                 line.erase(hash);
@@ -273,6 +301,9 @@ namespace fps
                 continue;
             }
 
+            // The key came before any '#', so the raw line has the same '=' first.
+            const std::string value = setting->secret ? Trim(rawLine.substr(rawLine.find('=') + 1)) : valueText;
+
             std::int64_t intValue = 0;
             double numberValue = 0.0;
             bool ok = false;
@@ -286,8 +317,8 @@ namespace fps
                 ok = ParseNumber(valueText, setting->minValue, setting->maxValue, &numberValue);
                 break;
             case Kind::Text:
-                ok = valueText.size() >= static_cast<std::size_t>(setting->minValue)
-                    && valueText.size() <= static_cast<std::size_t>(setting->maxValue);
+                ok = value.size() >= static_cast<std::size_t>(setting->minValue)
+                    && value.size() <= static_cast<std::size_t>(setting->maxValue);
                 break;
             case Kind::Choice:
                 for (const std::string& choice : setting->choices)
@@ -296,11 +327,11 @@ namespace fps
             }
             if (!ok)
             {
-                warnings->push_back(where + "bad value '" + valueText + "' for " + key + " (expected "
-                                    + Expected(*setting) + "), keeping the default");
+                warnings->push_back(where + "bad value '" + (setting->secret ? std::string("(hidden)") : valueText)
+                                    + "' for " + key + " (expected " + Expected(*setting) + "), keeping the default");
                 continue;
             }
-            setting->set(*config, intValue, numberValue, valueText);
+            setting->set(*config, intValue, numberValue, value);
         }
     }
 
@@ -319,7 +350,8 @@ namespace fps
     {
         std::vector<std::string> lines;
         for (const Setting& setting : Settings())
-            lines.push_back(setting.key + " = " + setting.get(config));
+            lines.push_back(setting.key + " = "
+                            + (setting.secret ? (setting.get(config).empty() ? "(empty)" : "(set)") : setting.get(config)));
         return lines;
     }
 }

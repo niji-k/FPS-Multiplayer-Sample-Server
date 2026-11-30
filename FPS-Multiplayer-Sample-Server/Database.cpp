@@ -1,0 +1,280 @@
+#include "Database.h"
+
+#include "Clock.h"
+#include "Log.h"
+
+// mysql.h includes windows.h (and winsock2.h when WIN32_LEAN_AND_MEAN is set).
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "errmsg.h"
+#include "mysql.h"
+#include "mysqld_error.h"
+
+#include <cstring>
+
+namespace fps
+{
+    namespace
+    {
+        const char* const kInsertSql =
+            "INSERT INTO accounts (login_id, nickname, pw_hash, pw_salt, pw_iterations) VALUES (?, ?, ?, ?, ?)";
+        const char* const kFindSql =
+            "SELECT account_id, nickname, pw_hash, pw_salt, pw_iterations FROM accounts WHERE login_id = ?";
+        const char* const kTouchSql =
+            "UPDATE accounts SET last_login_at = CURRENT_TIMESTAMP WHERE account_id = ?";
+
+        // Nickname column: 16 characters of up to 4 bytes.
+        constexpr std::size_t kNicknameBufferBytes = 64;
+
+        bool IsConnectionError(unsigned int code)
+        {
+            return code == CR_SERVER_GONE_ERROR || code == CR_SERVER_LOST || code == CR_CONNECTION_ERROR
+                || code == CR_CONN_HOST_ERROR || code == CR_SERVER_LOST_EXTENDED || code == CR_COMMANDS_OUT_OF_SYNC;
+        }
+
+        // Key name from an ER_DUP_ENTRY message: the text between the last "for key '" and the
+        // final quote. Empty if the message does not have that shape.
+        std::string DuplicateKeyName(const std::string& message)
+        {
+            static const std::string kMarker = "for key '";
+            const std::size_t at = message.rfind(kMarker);
+            if (at == std::string::npos || message.size() < at + kMarker.size() + 1 || message.back() != '\'')
+                return std::string();
+            const std::size_t begin = at + kMarker.size();
+            return message.substr(begin, message.size() - 1 - begin);
+        }
+
+        void BindBuffer(MYSQL_BIND& bind, enum_field_types type, void* buffer, unsigned long capacity,
+                        unsigned long* length)
+        {
+            std::memset(&bind, 0, sizeof bind);
+            bind.buffer_type = type;
+            bind.buffer = buffer;
+            bind.buffer_length = capacity;
+            bind.length = length;
+        }
+
+        // Input string parameter. *length must live until execute.
+        void BindString(MYSQL_BIND& bind, const std::string& value, unsigned long* length)
+        {
+            *length = static_cast<unsigned long>(value.size());
+            BindBuffer(bind, MYSQL_TYPE_STRING, const_cast<char*>(value.data()), *length, length);
+        }
+
+        void BindUInt(MYSQL_BIND& bind, std::uint32_t* value)
+        {
+            std::memset(&bind, 0, sizeof bind);
+            bind.buffer_type = MYSQL_TYPE_LONG;
+            bind.buffer = value;
+            bind.is_unsigned = true;
+        }
+    }
+
+    bool Database::InitLibrary()
+    {
+        return mysql_library_init(0, nullptr, nullptr) == 0;
+    }
+
+    void Database::EndThread()
+    {
+        mysql_thread_end();
+    }
+
+    Database::Database(const DbConfig& config) : config_(config)
+    {
+    }
+
+    Database::~Database()
+    {
+        Close();
+    }
+
+    void Database::Close()
+    {
+        MYSQL_STMT** statements[] = { &insert_, &find_, &touch_ };
+        for (MYSQL_STMT** stmt : statements)
+        {
+            if (*stmt != nullptr)
+                mysql_stmt_close(*stmt);
+            *stmt = nullptr;
+        }
+        if (conn_ != nullptr)
+            mysql_close(conn_);
+        conn_ = nullptr;
+    }
+
+    bool Database::Prepare(MYSQL_STMT** stmt, const char* sql)
+    {
+        *stmt = mysql_stmt_init(conn_);
+        if (*stmt == nullptr)
+        {
+            lastError_ = "mysql_stmt_init failed";
+            return false;
+        }
+        if (mysql_stmt_prepare(*stmt, sql, static_cast<unsigned long>(std::strlen(sql))) != 0)
+        {
+            lastError_ = std::string("prepare failed: ") + mysql_stmt_error(*stmt);
+            return false;
+        }
+        return true;
+    }
+
+    bool Database::Connect()
+    {
+        if (conn_ != nullptr)
+            return true;
+        const std::int64_t nowMs = SteadyMs();
+        if (nowMs < nextConnectMs_)
+            return false; // lastError_ still says why the last attempt failed.
+        nextConnectMs_ = nowMs + kReconnectDelayMs;
+
+        conn_ = mysql_init(nullptr);
+        if (conn_ == nullptr)
+        {
+            lastError_ = "mysql_init failed";
+            return false;
+        }
+        const unsigned int connectTimeoutS = 3, ioTimeoutS = 5;
+        mysql_options(conn_, MYSQL_SET_CHARSET_NAME, "utf8mb4");
+        mysql_options(conn_, MYSQL_OPT_CONNECT_TIMEOUT, &connectTimeoutS);
+        mysql_options(conn_, MYSQL_OPT_READ_TIMEOUT, &ioTimeoutS);
+        mysql_options(conn_, MYSQL_OPT_WRITE_TIMEOUT, &ioTimeoutS);
+        if (mysql_real_connect(conn_, config_.host.c_str(), config_.user.c_str(), config_.password.c_str(),
+                               config_.name.c_str(), config_.port, nullptr, 0) == nullptr)
+        {
+            lastError_ = std::to_string(mysql_errno(conn_)) + ' ' + mysql_error(conn_);
+            Close();
+            return false;
+        }
+        if (!Prepare(&insert_, kInsertSql) || !Prepare(&find_, kFindSql) || !Prepare(&touch_, kTouchSql))
+        {
+            Close();
+            return false;
+        }
+        LOG_INFO("db") << "connected to " << config_.host << ':' << config_.port << '/' << config_.name
+                       << " (MySQL " << mysql_get_server_info(conn_) << ')';
+        return true;
+    }
+
+    void Database::Fail(MYSQL_STMT* stmt)
+    {
+        const unsigned int code = mysql_stmt_errno(stmt);
+        lastError_ = std::to_string(code) + ' ' + mysql_stmt_error(stmt);
+        if (IsConnectionError(code))
+        {
+            LOG_WARN("db") << "connection lost: " << lastError_;
+            Close();
+            nextConnectMs_ = 0; // Reconnect at once on the next request.
+        }
+    }
+
+    Database::Status Database::InsertAccount(const std::string& loginId, const std::string& nickname,
+                                             const unsigned char* hash, const unsigned char* salt, std::uint32_t iterations,
+                                             std::uint32_t* accountId)
+    {
+        if (!Connect())
+            return Status::Error;
+        MYSQL_BIND params[5];
+        unsigned long idLength = 0, nickLength = 0;
+        unsigned long hashLength = password::kHashBytes, saltLength = password::kSaltBytes;
+        BindString(params[0], loginId, &idLength);
+        BindString(params[1], nickname, &nickLength);
+        BindBuffer(params[2], MYSQL_TYPE_BLOB, const_cast<unsigned char*>(hash), hashLength, &hashLength);
+        BindBuffer(params[3], MYSQL_TYPE_BLOB, const_cast<unsigned char*>(salt), saltLength, &saltLength);
+        BindUInt(params[4], &iterations);
+        if (mysql_stmt_bind_param(insert_, params) != 0 || mysql_stmt_execute(insert_) != 0)
+        {
+            if (mysql_stmt_errno(insert_) == ER_DUP_ENTRY)
+            {
+                // "Duplicate entry '<value>' for key 'accounts.uq_nickname'". The value is client
+                // data and may contain anything, so only the key name after the last "for key '"
+                // counts, and it must match exactly (D25).
+                const std::string key = DuplicateKeyName(mysql_stmt_error(insert_));
+                if (key == "accounts.uq_nickname")
+                    return Status::DuplicateNickname;
+                if (key == "accounts.uq_login_id")
+                    return Status::DuplicateLoginId;
+                lastError_ = std::string("unexpected duplicate key: ") + mysql_stmt_error(insert_);
+                LOG_WARN("db") << "register: duplicate on an unknown key '" << key << "'";
+                return Status::Error;
+            }
+            Fail(insert_);
+            return Status::Error;
+        }
+        *accountId = static_cast<std::uint32_t>(mysql_stmt_insert_id(insert_));
+        return Status::Ok;
+    }
+
+    Database::Status Database::FindAccount(const std::string& loginId, AccountRow* out)
+    {
+        if (!Connect())
+            return Status::Error;
+        MYSQL_BIND param[1];
+        unsigned long idLength = 0;
+        BindString(param[0], loginId, &idLength);
+
+        char nickname[kNicknameBufferBytes] = {};
+        unsigned long nickLength = 0, hashLength = 0, saltLength = 0;
+        std::uint32_t accountId = 0, iterations = 0;
+        MYSQL_BIND result[5];
+        BindUInt(result[0], &accountId);
+        BindBuffer(result[1], MYSQL_TYPE_STRING, nickname, sizeof nickname, &nickLength);
+        BindBuffer(result[2], MYSQL_TYPE_BLOB, out->hash, password::kHashBytes, &hashLength);
+        BindBuffer(result[3], MYSQL_TYPE_BLOB, out->salt, password::kSaltBytes, &saltLength);
+        BindUInt(result[4], &iterations);
+
+        if (mysql_stmt_bind_param(find_, param) != 0 || mysql_stmt_execute(find_) != 0
+            || mysql_stmt_bind_result(find_, result) != 0)
+        {
+            Fail(find_);
+            return Status::Error;
+        }
+        const int fetched = mysql_stmt_fetch(find_);
+        Status status = Status::Ok;
+        if (fetched == MYSQL_NO_DATA)
+            status = Status::NotFound;
+        else if (fetched == 1)
+        {
+            Fail(find_); // May close the connection, which frees the statement.
+            if (find_ != nullptr)
+            {
+                mysql_stmt_free_result(find_);
+                mysql_stmt_reset(find_);
+            }
+            return Status::Error;
+        }
+        else if (fetched == MYSQL_DATA_TRUNCATED || hashLength != password::kHashBytes
+                 || saltLength != password::kSaltBytes || nickLength > sizeof nickname)
+        {
+            lastError_ = "account row does not match the schema (sizes)";
+            status = Status::Error;
+        }
+        else
+        {
+            out->accountId = accountId;
+            out->nickname.assign(nickname, nickLength);
+            out->iterations = iterations;
+        }
+        mysql_stmt_free_result(find_);
+        mysql_stmt_reset(find_);
+        return status;
+    }
+
+    Database::Status Database::TouchLastLogin(std::uint32_t accountId)
+    {
+        if (!Connect())
+            return Status::Error;
+        MYSQL_BIND param[1];
+        BindUInt(param[0], &accountId);
+        if (mysql_stmt_bind_param(touch_, param) != 0 || mysql_stmt_execute(touch_) != 0)
+        {
+            Fail(touch_);
+            return Status::Error;
+        }
+        return Status::Ok;
+    }
+}

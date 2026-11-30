@@ -136,39 +136,68 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="AuthRules.cpp" />
+    <ClCompile Include="AuthWorker.cpp" />
     <ClCompile Include="Bullets.cpp" />
     <ClCompile Include="Chat.cpp" />
     <ClCompile Include="Collision.cpp" />
     <ClCompile Include="Config.cpp" />
+    <ClCompile Include="Database.cpp" />
     <ClCompile Include="Dispatcher.cpp" />
     <ClCompile Include="Game.cpp" />
     <ClCompile Include="Log.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="Map.cpp" />
+    <ClCompile Include="Password.cpp" />
     <ClCompile Include="RoomManager.cpp" />
+    <ClCompile Include="RoomManagerAuth.cpp" />
+    <ClCompile Include="Text.cpp" />
     <ClCompile Include="Transport.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AuthRules.h" />
+    <ClInclude Include="AuthWorker.h" />
     <ClInclude Include="Bullets.h" />
     <ClInclude Include="Chat.h" />
     <ClInclude Include="Clock.h" />
     <ClInclude Include="Collision.h" />
     <ClInclude Include="Config.h" />
+    <ClInclude Include="Database.h" />
     <ClInclude Include="Dispatcher.h" />
     <ClInclude Include="Game.h" />
     <ClInclude Include="Geometry.h" />
     <ClInclude Include="Log.h" />
     <ClInclude Include="Map.h" />
+    <ClInclude Include="Password.h" />
     <ClInclude Include="Room.h" />
     <ClInclude Include="RoomManager.h" />
+    <ClInclude Include="Text.h" />
     <ClInclude Include="Transport.h" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="..\proto\auth.proto" />
     <None Include="..\proto\chat.proto" />
     <None Include="..\proto\envelope.proto" />
     <None Include="..\proto\gameplay.proto" />
     <None Include="..\proto\match.proto" />
     <None Include="..\proto\room.proto" />
+  </ItemGroup>
+  <!-- MySQL client (S13, D21): libmysql 8.0.46 headers, import library and DLL are vendored in this
+       folder; the build never reads C:\Program Files. The DLL is copied next to the exe. -->
+  <ItemGroup>
+    <ClInclude Include="errmsg.h" />
+    <ClInclude Include="field_types.h" />
+    <ClInclude Include="my_command.h" />
+    <ClInclude Include="my_compress.h" />
+    <ClInclude Include="my_list.h" />
+    <ClInclude Include="mysql.h" />
+    <ClInclude Include="mysql_com.h" />
+    <ClInclude Include="mysql_time.h" />
+    <ClInclude Include="mysql_version.h" />
+    <ClInclude Include="mysqld_error.h" />
+    <ClInclude Include="mysql\client_plugin.h" />
+    <ClInclude Include="mysql\plugin_auth_common.h" />
+    <ClInclude Include="mysql\udf_registration_types.h" />
   </ItemGroup>
   <!-- Server settings (S12) and the map (M1): copied next to the exe ($(OutDir)), where the server looks for them. -->
   <ItemGroup>
@@ -176,6 +205,14 @@
       <DestinationFolders>$(OutDir)</DestinationFolders>
     </CopyFileToFolders>
     <CopyFileToFolders Include="..\config\arena.map">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="libmysql.dll">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+    </CopyFileToFolders>
+    <!-- DB credentials (S13, A51): git-ignored, written by the user from db.local.cfg.example.
+         Copied only when it exists; the build never creates or changes the source file. -->
+    <CopyFileToFolders Include="..\config\db.local.cfg" Condition="Exists('$(MSBuildProjectDirectory)\..\config\db.local.cfg')">
       <DestinationFolders>$(OutDir)</DestinationFolders>
     </CopyFileToFolders>
   </ItemGroup>
@@ -193,6 +230,10 @@
       <!-- C4251/C4275: protobuf DLL headers export classes with STL members. Benign with a matching CRT. -->
       <DisableSpecificWarnings>4251;4275;%(DisableSpecificWarnings)</DisableSpecificWarnings>
     </ClCompile>
+    <Link>
+      <!-- S13: vendored libmysql import library (D21); bcrypt.lib is part of the Windows SDK (PBKDF2, A73). -->
+      <AdditionalDependencies>$(MSBuildProjectDirectory)\libmysql.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
   </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.targets" Condition="exists('$(VsInstallRoot)\VC\vcpkg\scripts\buildsystems\msbuild\vcpkg.targets')" />

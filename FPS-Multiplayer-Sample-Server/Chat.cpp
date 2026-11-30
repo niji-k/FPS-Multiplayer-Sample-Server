@@ -1,5 +1,7 @@
 #include "Chat.h"
 
+#include "Text.h"
+
 #include <utility>
 
 namespace fps
@@ -8,20 +10,9 @@ namespace fps
     {
         ChatResult Sanitize(const std::string& raw, std::string* out)
         {
-            std::string text = raw;
-            for (char& c : text)
-            {
-                const unsigned char u = static_cast<unsigned char>(c);
-                if (u < 0x20 || u == 0x7F)
-                    c = ' ';
-            }
-
-            const std::size_t first = text.find_first_not_of(' ');
-            if (first == std::string::npos)
+            std::string text = text::Sanitize(raw); // Control chars -> spaces, trimmed (shared with nicknames).
+            if (text.empty())
                 return CHAT_EMPTY;
-            const std::size_t last = text.find_last_not_of(' ');
-            text = text.substr(first, last - first + 1);
-
             if (text.size() > kMaxTextBytes)
                 return CHAT_TOO_LONG;
             *out = std::move(text);

@@ -1,6 +1,7 @@
 #pragma once
 
-// Server logger (task S10, decisions A32-A39). Hand-written, single-threaded.
+// Server logger (task S10, decisions A32-A39). Hand-written. Lines from the auth worker
+// thread (S14) are serialized by a mutex in Write (A53); set the level and file before it starts.
 //
 // Line format:  2026-11-27 16:05:09.123 INFO  [room ] player 3 joined room 2
 //               local time to the ms, level, module tag (padded to 5), message.

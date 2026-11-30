@@ -10,6 +10,8 @@
 // value keeps its default. A later line for the same key wins.
 // Value kinds: integer (digits only), number (digits with an optional '.'), text,
 // choice (one of a fixed list of words, exact match).
+// Exception (S13, A51): db.password is read raw: everything after the first '=',
+// trimmed, so it may contain '#'. It is never printed (DescribeConfig shows "(set)").
 //
 // This file and Config.cpp use only the standard library, so the test client can
 // compile them to unit-check the parser.
@@ -82,9 +84,21 @@ namespace fps
                                     //            relative = next to the config file)
     };
 
+    // MySQL connection (S13, A73, A51). The password belongs in the git-ignored local
+    // file (config/db.local.cfg, read after server.cfg), never in a tracked file.
+    struct DbConfig
+    {
+        std::string host = "127.0.0.1"; // db.host     (text, 1-255 bytes)
+        std::uint32_t port = 3306;       // db.port     (1-65535)
+        std::string user;                // db.user     (text, 0-64 bytes)
+        std::string password;            // db.password (raw text, 0-256 bytes; never logged)
+        std::string name = "fps";        // db.name     (text, 1-64 bytes; tests use fps_test via --db-name)
+    };
+
     struct ServerConfig
     {
         LogConfig log;
+        DbConfig db;
         ChatConfig chat;
         MatchConfig match;
         GameplayConfig game;
@@ -100,6 +114,7 @@ namespace fps
     bool LoadConfigFile(const std::wstring& path, const std::string& sourceName, ServerConfig* config,
                         std::vector<std::string>* warnings);
 
-    // One line per setting, for the startup log.
+    // One line per setting, for the startup log. Secret values (db.password) are
+    // shown as "(set)" or "(empty)", never as text.
     std::vector<std::string> DescribeConfig(const ServerConfig& config);
 }

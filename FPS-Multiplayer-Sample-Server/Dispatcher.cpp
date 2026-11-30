@@ -8,6 +8,13 @@
 
 #include <string>
 
+// winerror.h (windows.h) defines ERROR_NOT_AUTHENTICATED as 1244L; the protobuf ErrorCode
+// value of the same name is 5 (P8). Drop the macro so the enum value is used (A58).
+#ifdef ERROR_NOT_AUTHENTICATED
+#undef ERROR_NOT_AUTHENTICATED
+#endif
+static_assert(fps::ERROR_NOT_AUTHENTICATED == 5, "ErrorCode::ERROR_NOT_AUTHENTICATED must be the protobuf value");
+
 namespace fps
 {
     namespace
@@ -52,6 +59,9 @@ namespace fps
         switch (type)
         {
         case Envelope::kReqPing:
+        case Envelope::kReqRegister:
+        case Envelope::kReqLogin:
+        case Envelope::kReqLogout:
         case Envelope::kReqRoomList:
         case Envelope::kReqCreateRoom:
         case Envelope::kReqJoinRoom:
@@ -69,7 +79,8 @@ namespace fps
             return;
         }
 
-        // Gameplay input is fire-and-forget (A16): any request_id, never a reply.
+        // Gameplay input is fire-and-forget (A16): any request_id, never a reply. Without a
+        // login there is no room, so RoomManager ignores it.
         switch (type)
         {
         case Envelope::kReqMove:
@@ -95,6 +106,15 @@ namespace fps
             return;
         }
 
+        // Login gate (A71): before login only ping, register and login are accepted.
+        const bool open = type == Envelope::kReqPing || type == Envelope::kReqRegister || type == Envelope::kReqLogin;
+        if (!open && !rooms_.IsLoggedIn(routingId))
+        {
+            LOG_DEBUG("net") << "type " << static_cast<int>(type) << " before login from [" << HexId(routingId) << "]";
+            ReplyError(transport_, routingId, requestId, ERROR_NOT_AUTHENTICATED);
+            return;
+        }
+
         // Debug only, and never for the gameplay requests above (they arrive per frame).
         LOG_DEBUG("net") << "request type " << static_cast<int>(type) << " id " << requestId
                          << " from [" << HexId(routingId) << "]";
@@ -111,6 +131,15 @@ namespace fps
             transport_.Reply(routingId, reply);
             break;
         }
+        case Envelope::kReqRegister:
+            rooms_.OnRegister(routingId, requestId, envelope.req_register());
+            break;
+        case Envelope::kReqLogin:
+            rooms_.OnLogin(routingId, requestId, envelope.req_login());
+            break;
+        case Envelope::kReqLogout:
+            rooms_.OnLogout(routingId, requestId, envelope.req_logout());
+            break;
         case Envelope::kReqRoomList:
             rooms_.OnRoomList(routingId, requestId, envelope.req_room_list());
             break;

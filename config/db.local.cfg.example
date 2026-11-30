@@ -1,0 +1,18 @@
+# Local database settings (task S13, decision A51). NOT committed.
+#
+# Copy this file to config/db.local.cfg (git-ignored) and fill in your MySQL account.
+# The build copies config/db.local.cfg next to the exe (only if it exists; it never
+# changes your file). The server reads db.local.cfg next to its config file, else next
+# to its exe, after server.cfg, so these values win over server.cfg.
+#
+# Format as in server.cfg. db.password is read raw: everything after "=" (trimmed), so it
+# may contain "#". Leading or trailing spaces in a password are not supported.
+# The password is never printed; the startup log shows "db.password = (set)".
+#
+# The account needs SELECT, INSERT and UPDATE on fps.accounts (and on fps_test.accounts
+# for the test suites). Create the tables first: db/schema.sql and db/test_schema.sql.
+
+db.host = 127.0.0.1
+db.port = 3306
+db.user =
+db.password =

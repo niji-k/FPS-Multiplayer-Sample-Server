@@ -1,0 +1,75 @@
+// Authentication messages (task P8, decisions D2, D18, D19, A70-A72).
+// Envelope field numbers 20-29, in the system range (see envelope.proto).
+//
+// Flow:
+//   ReqRegister -> ResRegister   creates an account; does not log in.
+//   ReqLogin    -> ResLogin      logs this connection in; nickname set on AUTH_OK.
+//   ReqLogout   -> ResLogout     leaves the room first (pushes as for ReqLeaveRoom).
+//   ResKickedPush                request_id 0, sent through ROUTER (not PUB) to a
+//                                connection whose account logged in elsewhere (D19).
+//
+// Before login only ReqPing, ReqRegister and ReqLogin are accepted; any other request
+// gets Envelope.error = ERROR_NOT_AUTHENTICATED and no payload (A71).
+// Second login (D19): ReqLogin for an account that is online on another connection
+// returns AUTH_ALREADY_ONLINE (only after the password was checked). To take over,
+// send ReqLogin again with kick_existing = true; the password is checked again, the
+// old connection is removed from its room like ReqLeaveRoom, gets ResKickedPush and is
+// logged out, and this login succeeds.
+//
+// Validation (A72, D23): login_id 4-16 characters a-z 0-9 _ (the server lowercases
+// it first). password 8-64 characters of printable ASCII 0x20-0x7E only (letters,
+// digits, symbols, space). nickname 1-16 bytes of UTF-8 after sanitizing like chat
+// (control characters become spaces, then trimmed).
+// IDs and nicknames are unique, case-insensitively. Only nicknames are ever sent to
+// other clients; the login ID never leaves the server.
+//
+// Security (D18, known risk): passwords travel in plaintext over ZeroMQ TCP.
+
+syntax = "proto3";
+
+package fps;
+
+option csharp_namespace = "Fps.Protocol";
+option optimize_for = SPEED;
+
+enum AuthResult {
+  AUTH_OK = 0;
+  AUTH_BAD_CREDENTIALS = 1;    // Unknown ID or wrong password (same result for both).
+  AUTH_ID_TAKEN = 2;           // Register: the ID exists (case-insensitive).
+  AUTH_NICKNAME_TAKEN = 3;     // Register: the nickname exists (case-insensitive).
+  AUTH_INVALID_ID = 4;         // Not 4-16 characters of a-z 0-9 _ (after lowercasing).
+  AUTH_INVALID_PASSWORD = 5;   // Not 8-64 bytes.
+  AUTH_INVALID_NICKNAME = 6;   // Empty, longer than 16 bytes, or not valid UTF-8 (after sanitizing).
+  AUTH_ALREADY_ONLINE = 7;     // D19: online elsewhere; resend ReqLogin with kick_existing = true.
+  AUTH_ALREADY_LOGGED_IN = 8;  // This connection is already logged in (ReqLogin only).
+  AUTH_UNAVAILABLE = 9;        // Database down, database error, or the server is too busy. Try again later.
+}
+
+message ReqRegister {
+  string login_id = 1;
+  string password = 2;
+  string nickname = 3;
+}
+
+message ResRegister {
+  AuthResult result = 1;  // Does not log in: send ReqLogin next.
+}
+
+message ReqLogin {
+  string login_id = 1;
+  string password = 2;
+  bool kick_existing = 3;  // D19: true after AUTH_ALREADY_ONLINE, to remove the other session.
+}
+
+message ResLogin {
+  AuthResult result = 1;
+  string nickname = 2;  // Set on AUTH_OK. Shown as display_name everywhere.
+}
+
+message ReqLogout {}
+
+message ResLogout {}
+
+// Sent through ROUTER to the old connection when another login took over its account.
+// The connection is logged out and out of its room; the client returns to the login screen.
+message ResKickedPush {}

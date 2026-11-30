@@ -11,7 +11,7 @@ call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\v
 cd /d "%~dp0"
 set PBCC=
 for %%F in ("%GEN%\*.pb.cc") do call set PBCC=%%PBCC%% "%%~fF"
-cl /nologo /std:c++14 /EHsc /MDd /Zi /W3 /wd4251 /wd4275 /D_DEBUG /I"%VI%\include" /I"%GEN%" /I"%SRV%\FPS-Multiplayer-Sample-Server" test_client.cpp "%SRV%\FPS-Multiplayer-Sample-Server\Config.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\Map.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\Collision.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\Bullets.cpp" %PBCC% /Fe:test_client.exe /link /LIBPATH:"%VI%\debug\lib" libzmq-mt-gd-4_3_5.lib libprotobufd.lib || exit /b 1
+cl /nologo /std:c++14 /EHsc /MDd /Zi /W3 /wd4251 /wd4275 /D_DEBUG /I"%VI%\include" /I"%GEN%" /I"%SRV%\FPS-Multiplayer-Sample-Server" test_client.cpp "%SRV%\FPS-Multiplayer-Sample-Server\Config.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\Map.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\Collision.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\Bullets.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\Text.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\AuthRules.cpp" "%SRV%\FPS-Multiplayer-Sample-Server\Password.cpp" %PBCC% /Fe:test_client.exe /link /LIBPATH:"%VI%\debug\lib" libzmq-mt-gd-4_3_5.lib libprotobufd.lib || exit /b 1
 copy /y "%VI%\debug\bin\libzmq-mt-gd-4_3_5.dll" . >nul
 copy /y "%VI%\debug\bin\libprotobufd.dll" . >nul
 rem Keep a copy of the sample config here, like the server build does next to its exe.

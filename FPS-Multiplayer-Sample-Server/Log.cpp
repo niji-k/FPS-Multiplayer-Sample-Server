@@ -4,13 +4,15 @@
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <mutex>
 
 namespace fps
 {
     namespace
     {
-        LogLevel g_level = LogLevel::Info;
+        LogLevel g_level = LogLevel::Info;  // Set at startup, before the auth worker starts (S14).
         std::ofstream g_file;
+        std::mutex g_writeMutex;            // The auth worker thread logs too (S14, A53).
 
         // "2026-11-27 16:05:09.123", local time.
         std::string Timestamp()
@@ -68,7 +70,17 @@ namespace fps
         {
             char prefix[64];
             std::snprintf(prefix, sizeof(prefix), " %s [%-5s] ", LevelName(level), tag);
-            const std::string line = Timestamp() + prefix + message + "\n";
+            // Backstop (D25): a message never contains control characters, so no text from a
+            // client can start a fake log line.
+            std::string body = message;
+            for (char& c : body)
+            {
+                const unsigned char u = static_cast<unsigned char>(c);
+                if (u < 0x20 || u == 0x7F)
+                    c = ' ';
+            }
+            const std::string line = Timestamp() + prefix + body + "\n";
+            std::lock_guard<std::mutex> lock(g_writeMutex);
             std::fwrite(line.data(), 1, line.size(), stdout);
             std::fflush(stdout);
             if (g_file.is_open())
