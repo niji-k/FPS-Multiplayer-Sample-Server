@@ -10,8 +10,9 @@
 // Register/login work (hashing, MySQL) runs on the AuthWorker thread; results are
 // applied here, on the main thread, by ProcessAuthResults.
 // Rooms are removed when their last member leaves; their chat history goes with them.
-// A session that sends nothing for kSessionTimeoutMs is removed as if it had sent
-// ReqLeaveRoom (decision A6) and logged out. Clients ping every 2 s, which keeps them alive.
+// A session that sends nothing for session.max_offline_ms (server.cfg, default 10 s, D26)
+// is removed as if it had sent ReqLeaveRoom (decision A6) and logged out. Clients ping
+// every 2 s, which keeps them alive.
 
 #include "AuthWorker.h"
 #include "Chat.h"
@@ -40,7 +41,6 @@ namespace fps
         static constexpr std::uint32_t kDefaultMaxPlayers   = 8;
         static constexpr std::uint32_t kMaxPlayersLimit     = 16;
         static constexpr std::size_t   kMaxMembers          = 32; // Players + spectators.
-        static constexpr std::int64_t  kSessionTimeoutMs    = 10000;
 
         RoomManager(Transport& transport, const ServerConfig& config, const MapData& map, AuthWorker& auth);
 
@@ -51,7 +51,7 @@ namespace fps
         // Records activity for a routing id. Call for every message it sends.
         // nowMs is a steady (monotonic) clock.
         void Touch(const std::string& routingId, std::int64_t nowMs);
-        // Removes sessions idle for more than kSessionTimeoutMs: leaves their room
+        // Removes sessions idle for more than session.max_offline_ms: leaves their room
         // (leave push + list push, like ReqLeaveRoom), logs out and frees the session.
         void RemoveIdleSessions(std::int64_t nowMs);
 
@@ -107,6 +107,7 @@ namespace fps
         Transport& transport_;
         AuthWorker& auth_;
         const ChatConfig chatConfig_;
+        const SessionConfig sessionConfig_;
         Game game_;
         bool roomListDirty_ = false; // Set by Game when a pending change alters a player count.
         std::map<std::uint32_t, Room> rooms_;                  // Ordered by id = list order.

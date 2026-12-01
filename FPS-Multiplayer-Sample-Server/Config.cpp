@@ -207,6 +207,10 @@ namespace fps
                     [](ServerConfig& c, const std::string& v) { c.game.mapFile = v; },
                     [](const ServerConfig& c) { return c.game.mapFile; }));
 
+                s.push_back(IntSetting("session.max_offline_ms", 10 * 1000, 180 * 1000,
+                    [](ServerConfig& c, std::int64_t v) { c.session.maxOfflineMs = static_cast<std::uint32_t>(v); },
+                    [](const ServerConfig& c) { return static_cast<std::int64_t>(c.session.maxOfflineMs); }));
+
                 for (std::uint32_t id = 1; id <= kCharacterCount; ++id)
                 {
                     const std::size_t i = id - 1;

@@ -58,10 +58,12 @@ tools/testclient/*.log
 # Copy of config/arena.map made by tools/testclient/build.bat
 tools/testclient/arena.map
 
-# Vendored MySQL client library (S13, D21): libmysql 8.0.46 import library and DLL, committed
-# on purpose next to the server sources. Exceptions to *.lib / *.dll above.
-!FPS-Multiplayer-Sample-Server/libmysql.lib
-!FPS-Multiplayer-Sample-Server/libmysql.dll
+# Vendored MySQL client library (S13, D21): libmysql 8.0.46 import library and DLL, plus the
+# OpenSSL 3 DLLs it needs, committed on purpose in mysql/. Exceptions to *.lib / *.dll above.
+!FPS-Multiplayer-Sample-Server/mysql/libmysql.lib
+!FPS-Multiplayer-Sample-Server/mysql/libmysql.dll
+!FPS-Multiplayer-Sample-Server/mysql/libcrypto-3-x64.dll
+!FPS-Multiplayer-Sample-Server/mysql/libssl-3-x64.dll
 
 # Local DB credentials (S13, A51): never commit. Template: config/db.local.cfg.example.
 db.local.cfg

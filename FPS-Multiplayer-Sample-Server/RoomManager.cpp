@@ -35,7 +35,7 @@ namespace fps
     // --- RoomManager ---
 
     RoomManager::RoomManager(Transport& transport, const ServerConfig& config, const MapData& map, AuthWorker& auth)
-        : transport_(transport), auth_(auth), chatConfig_(config.chat),
+        : transport_(transport), auth_(auth), chatConfig_(config.chat), sessionConfig_(config.session),
           game_(transport, config.match, config.game, map, [this] { roomListDirty_ = true; })
     {
     }
@@ -169,7 +169,7 @@ namespace fps
     {
         std::vector<std::string> idle;
         for (const auto& entry : sessions_)
-            if (nowMs - entry.second.lastSeenMs > kSessionTimeoutMs)
+            if (nowMs - entry.second.lastSeenMs > sessionConfig_.maxOfflineMs)
                 idle.push_back(entry.first);
 
         for (const std::string& routingId : idle)

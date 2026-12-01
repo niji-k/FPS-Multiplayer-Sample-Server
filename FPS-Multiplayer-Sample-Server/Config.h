@@ -95,6 +95,11 @@ namespace fps
         std::string name = "fps";        // db.name     (text, 1-64 bytes; tests use fps_test via --db-name)
     };
 
+    struct SessionConfig
+    {
+        std::uint32_t maxOfflineMs = 10000; // session.max_offline_ms (10000-180000; maximum wait before kicking session out)
+    };
+
     struct ServerConfig
     {
         LogConfig log;
@@ -102,6 +107,7 @@ namespace fps
         ChatConfig chat;
         MatchConfig match;
         GameplayConfig game;
+        SessionConfig session;
     };
 
     // Applies the settings in `in` on top of *config. Problems are appended to
