@@ -182,8 +182,9 @@
     <None Include="..\proto\match.proto" />
     <None Include="..\proto\room.proto" />
   </ItemGroup>
-  <!-- MySQL client (S13, D21): libmysql 8.0.46 headers, import library and DLL are vendored in this
-       folder; the build never reads C:\Program Files. The DLL is copied next to the exe. -->
+  <!-- MySQL client (S13, D21): libmysql 8.0.46 headers, import library and DLLs are vendored in this
+       folder (import library and DLLs in mysql\, with OpenSSL 3 libcrypto/libssl that libmysql.dll needs);
+       the build never reads C:\Program Files. The DLLs are copied next to the exe. -->
   <ItemGroup>
     <ClInclude Include="errmsg.h" />
     <ClInclude Include="field_types.h" />
@@ -207,7 +208,13 @@
     <CopyFileToFolders Include="..\config\arena.map">
       <DestinationFolders>$(OutDir)</DestinationFolders>
     </CopyFileToFolders>
-    <CopyFileToFolders Include="libmysql.dll">
+    <CopyFileToFolders Include="mysql\libcrypto-3-x64.dll">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="mysql\libssl-3-x64.dll">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="mysql\libmysql.dll">
       <DestinationFolders>$(OutDir)</DestinationFolders>
     </CopyFileToFolders>
     <!-- DB credentials (S13, A51): git-ignored, written by the user from db.local.cfg.example.
@@ -232,7 +239,7 @@
     </ClCompile>
     <Link>
       <!-- S13: vendored libmysql import library (D21); bcrypt.lib is part of the Windows SDK (PBKDF2, A73). -->
-      <AdditionalDependencies>$(MSBuildProjectDirectory)\libmysql.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(MSBuildProjectDirectory)\mysql\libmysql.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
