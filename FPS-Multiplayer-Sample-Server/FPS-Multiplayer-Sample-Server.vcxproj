@@ -149,8 +149,10 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="Map.cpp" />
     <ClCompile Include="Password.cpp" />
+    <ClCompile Include="RankingWorker.cpp" />
     <ClCompile Include="RoomManager.cpp" />
     <ClCompile Include="RoomManagerAuth.cpp" />
+    <ClCompile Include="Scoring.cpp" />
     <ClCompile Include="Text.cpp" />
     <ClCompile Include="Transport.cpp" />
   </ItemGroup>
@@ -169,8 +171,10 @@
     <ClInclude Include="Log.h" />
     <ClInclude Include="Map.h" />
     <ClInclude Include="Password.h" />
+    <ClInclude Include="RankingWorker.h" />
     <ClInclude Include="Room.h" />
     <ClInclude Include="RoomManager.h" />
+    <ClInclude Include="Scoring.h" />
     <ClInclude Include="Text.h" />
     <ClInclude Include="Transport.h" />
   </ItemGroup>
@@ -200,9 +204,12 @@
     <ClInclude Include="mysql\plugin_auth_common.h" />
     <ClInclude Include="mysql\udf_registration_types.h" />
   </ItemGroup>
-  <!-- Server settings (S12) and the map (M1): copied next to the exe ($(OutDir)), where the server looks for them. -->
+  <!-- Server settings (S12), gameplay settings (S16, A74) and the map (M1): copied next to the exe ($(OutDir)), where the server looks for them. -->
   <ItemGroup>
     <CopyFileToFolders Include="..\config\server.cfg">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="..\config\game.cfg">
       <DestinationFolders>$(OutDir)</DestinationFolders>
     </CopyFileToFolders>
     <CopyFileToFolders Include="..\config\arena.map">

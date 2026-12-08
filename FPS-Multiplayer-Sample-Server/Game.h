@@ -17,11 +17,15 @@
 //
 // Movement is client-authoritative with sanity checks; combat is server-authoritative.
 // Bullet flight and collision live in Bullets.cpp.
+// Ranking score (S17, A76): every death is reported to onScore as a ScoreBook (Scoring.h):
+// the victim's account loses game.death_points, the account that fired the bullet gains
+// game.kill_points. Per-match kills/deaths (results) are separate and unchanged.
 
 #include "Bullets.h"
 #include "Config.h"
 #include "Map.h"
 #include "Room.h"
+#include "Scoring.h"
 #include "gameplay.pb.h"
 
 #include <cstdint>
@@ -44,9 +48,10 @@ namespace fps
         static constexpr std::int64_t kFireIntervalToleranceMs = 20; // Network jitter allowance.
 
         // onPlayerCountChanged: called when Game changes a member's role (pending change
-        // applied), so the owner can push the lobby list.
+        // applied), so the owner can push the lobby list. onScore: called once per death
+        // with the score changes (S17); it must not block (the tick loop calls it).
         Game(Transport& transport, const MatchConfig& match, const GameplayConfig& game, const MapData& map,
-             std::function<void()> onPlayerCountChanged);
+             std::function<void()> onPlayerCountChanged, std::function<void(const ScoreBook&)> onScore);
 
         std::int64_t TickIntervalMs() const { return tickIntervalMs_; }
 
@@ -80,7 +85,10 @@ namespace fps
         void PublishMatchState(const Room& room, std::int64_t nowMs);
 
         void Spawn(Room& room, Member& member, std::int64_t nowMs);
-        void Kill(Room& room, std::uint32_t victimId, std::uint32_t killerId, std::int64_t nowMs);
+        // killerAccountId: the bullet owner's account (0 = no killer); scored even if that
+        // player is no longer in the room (A76).
+        void Kill(Room& room, std::uint32_t victimId, std::uint32_t killerId, std::uint32_t killerAccountId,
+                  std::int64_t nowMs);
         // Applies a pending change, if any, and publishes the lobby state.
         void ApplyPending(Room& room, Member& member);
         void StepBullets(Room& room, std::int64_t nowMs);
@@ -94,6 +102,8 @@ namespace fps
         const GameplayConfig game_;
         const MapData& map_;
         const std::function<void()> onPlayerCountChanged_;
+        const std::function<void(const ScoreBook&)> onScore_;
+        ScoreRules scoreRules_;
         BulletSettings bullets_;
         std::int64_t tickIntervalMs_;
         float tickSeconds_;

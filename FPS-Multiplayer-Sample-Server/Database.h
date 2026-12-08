@@ -1,13 +1,17 @@
 #pragma once
 
-// MySQL access for accounts (task S13, decisions D21, D22, A73). libmysql C API,
-// prepared statements only (no SQL is built from input).
-// Used only by the auth worker thread (AuthWorker): one connection, not thread-safe.
+// MySQL access for accounts (task S13, decisions D21, D22, A73) and rankings (task S18,
+// A77). libmysql C API, prepared statements only (no SQL is built from input).
+// One Database is one connection, used by one thread only (not thread-safe): the auth
+// worker and the ranking worker each have their own (A77).
 // The connection is opened on first use and reopened after a connection error
-// (at most one attempt per kReconnectDelayMs while the server is down).
+// (at most one attempt per kReconnectDelayMs while the server is down). Each statement
+// is prepared on its first use, so a missing table only fails the statements that use
+// it (S18: the rankings table may be added after the server is set up).
 
 #include "Config.h"
 #include "Password.h"
+#include "Scoring.h"
 
 #include <cstdint>
 #include <string>
@@ -29,6 +33,7 @@ namespace fps
     class Database
     {
     public:
+        // NotFound: FindAccount found no row; AddToRanking's account does not exist (any more).
         enum class Status { Ok, NotFound, DuplicateLoginId, DuplicateNickname, Error };
 
         static constexpr std::int64_t kReconnectDelayMs = 2000;
@@ -38,7 +43,8 @@ namespace fps
         // Call at the end of a thread that used a Database (mysql_thread_end).
         static void EndThread();
 
-        explicit Database(const DbConfig& config);
+        // `purpose` names the connection in the log ("auth", "ranking").
+        Database(const DbConfig& config, const char* purpose);
         ~Database();
         Database(const Database&) = delete;
         Database& operator=(const Database&) = delete;
@@ -51,6 +57,11 @@ namespace fps
                              std::uint32_t* accountId);
         Status FindAccount(const std::string& loginId, AccountRow* out);
         Status TouchLastLogin(std::uint32_t accountId);
+        // Adds a delta to the account's rankings row, creating it if needed (S18, A77). The
+        // totals are clamped to the column ranges (score: INT, kills/deaths: INT UNSIGNED).
+        Status AddToRanking(std::uint32_t accountId, const ScoreDelta& delta);
+        // Prepares the ranking statement now, so a missing table shows at startup.
+        bool CheckRanking();
 
         // The last error, for the log. MySQL's text; never contains the DB password.
         const std::string& LastError() const { return lastError_; }
@@ -58,14 +69,18 @@ namespace fps
     private:
         void Close();
         bool Prepare(MYSQL_STMT** stmt, const char* sql);
+        // Connects if needed and prepares *stmt if it is not yet. False on failure (LastError).
+        bool Ready(MYSQL_STMT** stmt, const char* sql);
         // Records the statement's error. Closes the connection if it was a connection error.
         void Fail(MYSQL_STMT* stmt);
 
         DbConfig config_;
+        const char* purpose_;
         MYSQL* conn_ = nullptr;
         MYSQL_STMT* insert_ = nullptr;
         MYSQL_STMT* find_ = nullptr;
         MYSQL_STMT* touch_ = nullptr;
+        MYSQL_STMT* rank_ = nullptr;
         std::int64_t nextConnectMs_ = 0;
         std::string lastError_;
     };

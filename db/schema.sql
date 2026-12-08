@@ -1,11 +1,13 @@
--- clank accounts schema (task S13, decisions D20, D22, A72, A73). MySQL 8.0.
+-- clank schema: accounts (task S13, decisions D20, D22, A72, A73) and rankings (task S18,
+-- decisions D4, A77). MySQL 8.0.
 -- Safe to run again: it never drops or changes existing data.
 --
 -- Run once (prompts for the password):
 --   mysql -u root -p < db/schema.sql
--- The server needs only SELECT, INSERT and UPDATE on fps.accounts.
--- The test client uses a separate database, fps_test: db/test_schema.sql (same table).
--- Keep the CREATE TABLE in both files identical.
+-- The server needs only SELECT, INSERT and UPDATE on fps.accounts and fps.rankings.
+-- The test client uses a separate database, fps_test: db/test_schema.sql (same tables).
+-- Keep the CREATE TABLE statements in both files identical. Run both again after a new
+-- table is added (CREATE TABLE IF NOT EXISTS leaves existing tables and rows alone).
 
 CREATE DATABASE IF NOT EXISTS fps
   CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
@@ -27,4 +29,20 @@ CREATE TABLE IF NOT EXISTS accounts (
   PRIMARY KEY (account_id),
   UNIQUE KEY uq_login_id (login_id),
   UNIQUE KEY uq_nickname (nickname)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
+
+-- Ranking (task S18, decisions D4, A76, A77): lifetime score per account. A row appears on the
+-- account's first scored death or kill. The server only adds deltas (INSERT ... ON DUPLICATE
+-- KEY UPDATE score = score + ?), so rooms never overwrite each other; totals are clamped to the
+-- column ranges. score is signed and may go below zero. Deleting an account deletes its row.
+CREATE TABLE IF NOT EXISTS rankings (
+  account_id INT UNSIGNED NOT NULL,
+  score      INT          NOT NULL DEFAULT 0,
+  kills      INT UNSIGNED NOT NULL DEFAULT 0,
+  deaths     INT UNSIGNED NOT NULL DEFAULT 0,
+  updated_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (account_id),
+  -- The ranking page (P7/S8): best first, ties by account id.
+  KEY ix_score (score DESC, account_id),
+  CONSTRAINT fk_rankings_account FOREIGN KEY (account_id) REFERENCES accounts (account_id) ON DELETE CASCADE
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;

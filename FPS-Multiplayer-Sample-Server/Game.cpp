@@ -30,10 +30,13 @@ namespace fps
     }
 
     Game::Game(Transport& transport, const MatchConfig& match, const GameplayConfig& game, const MapData& map,
-               std::function<void()> onPlayerCountChanged)
+               std::function<void()> onPlayerCountChanged, std::function<void(const ScoreBook&)> onScore)
         : transport_(transport), match_(match), game_(game), map_(map),
-          onPlayerCountChanged_(std::move(onPlayerCountChanged)), random_(std::random_device{}())
+          onPlayerCountChanged_(std::move(onPlayerCountChanged)), onScore_(std::move(onScore)),
+          random_(std::random_device{}())
     {
+        scoreRules_.killPoints = game.killPoints;
+        scoreRules_.deathPoints = game.deathPoints;
         bullets_.speed = static_cast<float>(game.bulletSpeed);
         bullets_.lifetimeSec = static_cast<float>(game.bulletLifetimeMs) / 1000.0f;
         bullets_.radius = static_cast<float>(game.bulletRadius);
@@ -317,7 +320,8 @@ namespace fps
                           << " (character " << c.characterId << ")";
     }
 
-    void Game::Kill(Room& room, std::uint32_t victimId, std::uint32_t killerId, std::int64_t nowMs)
+    void Game::Kill(Room& room, std::uint32_t victimId, std::uint32_t killerId, std::uint32_t killerAccountId,
+                    std::int64_t nowMs)
     {
         Member* victim = room.Find(victimId);
         if (victim == nullptr || !victim->character.alive)
@@ -325,9 +329,15 @@ namespace fps
         victim->character.alive = false;
         victim->character.hp = 0;
         ++victim->deaths;
+        // Match results count the kill only while the killer is in the room (A13)...
         Member* killer = killerId != 0 && killerId != victimId ? room.Find(killerId) : nullptr;
         if (killer != nullptr)
             ++killer->kills;
+        // ... the ranking score always goes to the bullet owner's account (A76).
+        ScoreBook score;
+        ScoreDeath(scoreRules_, victim->accountId, killerId != victimId ? killerAccountId : 0, &score);
+        if (onScore_)
+            onScore_(score);
 
         // A pending change takes effect now (A13); the respawn uses the new state. No
         // automatic respawn: the victim sends ReqRespawn after respawn_ms (U7).
@@ -344,7 +354,12 @@ namespace fps
         death->set_respawn_in_ms(canRespawn ? static_cast<std::uint32_t>(game_.respawnMs) : 0);
         death->set_can_respawn(canRespawn);
         transport_.Publish(room.id, push);
-        LOG_INFO("game") << "room " << room.id << ": player " << victimId << " died (killer " << killerId << ")";
+        LOG_INFO("game") << "room " << room.id << ": player " << victimId << " died (killer " << killerId
+                         << "; score: account " << victim->accountId << " -" << scoreRules_.deathPoints
+                         << (killerAccountId != 0 && killerAccountId != victim->accountId
+                                 ? ", account " + std::to_string(killerAccountId) + " +" + std::to_string(scoreRules_.killPoints)
+                                 : std::string())
+                         << ")";
 
         ApplyPending(room, *victim);
     }
@@ -411,7 +426,7 @@ namespace fps
         c.lastMoveSeq = req.seq();
 
         if (position.y < map_.boundsMin.y)
-            Kill(room, playerId, 0, nowMs); // Fell below the kill height.
+            Kill(room, playerId, 0, 0, nowMs); // Fell below the kill height: no killer, still a death (A76).
     }
 
     void Game::OnFire(Room& room, std::uint32_t playerId, const ReqFire& req, std::int64_t nowMs)
@@ -448,6 +463,7 @@ namespace fps
         c.lastFireMs = nowMs;
         c.hasFired = true;
         room.bullets.push_back(MakeBullet(room.nextBulletId++, playerId, req.shot_seq(), stats.damage, origin, direction, bullets_));
+        room.bullets.back().ownerAccountId = member->accountId; // Kept if the shooter leaves (A76).
         const Bullet& bullet = room.bullets.back();
 
         Envelope push;
@@ -539,7 +555,7 @@ namespace fps
 
             if (vc.hp <= 0)
             {
-                Kill(room, step.victimId, bullet.ownerId, nowMs);
+                Kill(room, step.victimId, bullet.ownerId, bullet.ownerAccountId, nowMs);
                 targets.erase(std::remove_if(targets.begin(), targets.end(),
                                              [&](const BulletTarget& t) { return t.playerId == step.victimId; }),
                               targets.end());

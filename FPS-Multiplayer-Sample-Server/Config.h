@@ -4,6 +4,10 @@
 // gameplay settings: tasks S6/S7, decisions A13 and A14).
 // Read once at startup; no reload.
 //
+// Two files (task S16, decision A74): game.cfg holds every game.* and character.* key,
+// server.cfg (and db.local.cfg) everything else. A key in the wrong file is a warning
+// and is ignored. Both use the same format and parser.
+//
 // Format: one `key = value` per line. `#` starts a comment (whole line or after a
 // value). Blank lines are ignored. Spaces around keys and values are trimmed.
 // Unknown keys, lines without '=', and bad values are reported as warnings; a bad
@@ -62,7 +66,10 @@ namespace fps
         std::int64_t respawnMs = 0;          // game.respawn_ms         (0-60000; minimum wait before ReqRespawn, U7)
         std::uint32_t tickHz = 30;           // game.tick_hz            (1-240)
         std::uint32_t snapshotHz = 20;       // game.snapshot_hz        (1-240; at most one per tick)
-        std::string mapFile = "arena.map";   // game.map_file           (text; relative = next to the config file, else next to the exe)
+        std::string mapFile = "arena.map";   // game.map_file           (text; relative = next to game.cfg, else next to the exe)
+        // Ranking score per account (S17, A75, A76): never negative here; the key sets the sign.
+        std::int32_t killPoints = 10;        // game.kill_points        (0-100000; added to the shooter's account)
+        std::int32_t deathPoints = 5;        // game.death_points       (0-100000; subtracted from the victim's account)
         CharacterConfig characters[kCharacterCount] = {
             { "Capsule", 100, 5.0, 12, 250, 1500, 20 },
             { "Cube", 150, 4.0, 6, 500, 2000, 35 },
@@ -100,6 +107,17 @@ namespace fps
         std::uint32_t maxOfflineMs = 10000; // session.max_offline_ms (10000-180000; maximum wait before kicking session out)
     };
 
+    // Which file a setting belongs in (A74), decided by the key prefix. Invalid: a key whose prefix
+    // is assigned to no file (A87); DescribeConfig(config, ConfigFile::Invalid) lists such settings.
+    enum class ConfigFile {
+        Invalid, // this is not a valid setting file!
+        Server,
+        Game
+    };
+
+    // The file name used in warnings and the startup log: "server.cfg", "game.cfg" or "no config file".
+    const char* ConfigFileName(ConfigFile file);
+
     struct ServerConfig
     {
         LogConfig log;
@@ -110,17 +128,18 @@ namespace fps
         SessionConfig session;
     };
 
-    // Applies the settings in `in` on top of *config. Problems are appended to
-    // *warnings as "<sourceName>:<line>: <message>". Never throws for bad input.
-    void ParseConfig(std::istream& in, const std::string& sourceName, ServerConfig* config,
+    // Applies the settings in `in` on top of *config. `file` says which keys belong
+    // there; others warn and are ignored (A74). Problems are appended to *warnings as
+    // "<sourceName>:<line>: <message>". Never throws for bad input.
+    void ParseConfig(std::istream& in, const std::string& sourceName, ConfigFile file, ServerConfig* config,
                      std::vector<std::string>* warnings);
 
     // Opens `path` and parses it; warnings name the file as `sourceName`. Returns
     // false (config unchanged) if the file cannot be opened.
-    bool LoadConfigFile(const std::wstring& path, const std::string& sourceName, ServerConfig* config,
-                        std::vector<std::string>* warnings);
+    bool LoadConfigFile(const std::wstring& path, const std::string& sourceName, ConfigFile file,
+                        ServerConfig* config, std::vector<std::string>* warnings);
 
-    // One line per setting, for the startup log. Secret values (db.password) are
-    // shown as "(set)" or "(empty)", never as text.
-    std::vector<std::string> DescribeConfig(const ServerConfig& config);
+    // One line per setting of `file`, for the startup log. Secret values (db.password)
+    // are shown as "(set)" or "(empty)", never as text.
+    std::vector<std::string> DescribeConfig(const ServerConfig& config, ConfigFile file);
 }

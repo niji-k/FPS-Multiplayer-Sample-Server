@@ -6,18 +6,21 @@
 //   test_client.exe <pub port> <router port> --limits <count> <window_ms> <history>
 //       Chat limits against a server started with --config <a cfg with those values>,
 //       e.g. limits.cfg here: --limits 2 2000 3
-//   test_client.exe <pub port> <router port> --match <cfg>
-//       Match loop and gameplay (S6, S7) against a server started with --config <cfg>,
-//       e.g. match.cfg here (short phases, test map match.map). About 20 s.
+//   test_client.exe <pub port> <router port> --match <cfg> <game cfg>
+//       Match loop and gameplay (S6, S7) against a server started with --config <cfg>
+//       --game-config <game cfg>, e.g. match.cfg and match_game.cfg here (short phases,
+//       test map match.map). About 20 s.
 //   test_client.exe --parser
 //       Config, map, collision, bullet, account-rule and PBKDF2 checks only (no server). These
 //       also run first in every other mode.
 // Auth (S14): every server mode logs its clients in first and needs MySQL. Start the server
 // with --db-name fps_test (the test database, db/test_schema.sql) and DB credentials in
 // config/db.local.cfg. Accounts are new per run (t<6 hex>_<name>) and never deleted (A57).
+// Rankings (S18): the match mode also reads its accounts' rankings rows from fps_test
+// itself, with the credentials in config/db.local.cfg (never printed; A81).
 // The default mode also runs the [S14] auth checks (gate, register, login, kick, logout).
-// Runs from any folder. The offline checks read server.cfg and arena.map from the current
-// folder, else from next to the exe (build.bat copies both from config\ there).
+// Runs from any folder. The offline checks read server.cfg, game.cfg and arena.map from the
+// current folder, else from next to the exe (build.bat copies them from config\ there).
 #include "Bullets.h"
 #include "Clock.h"
 #include "Collision.h"
@@ -25,6 +28,7 @@
 #include "AuthRules.h"
 #include "Map.h"
 #include "Password.h"
+#include "Scoring.h"
 #include "Text.h"
 #include "envelope.pb.h"
 
@@ -39,6 +43,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+// S18: the test client reads its accounts' rankings rows from fps_test (A81).
+#include "mysql.h"
 
 // winerror.h (windows.h) defines ERROR_NOT_AUTHENTICATED as 1244L; the protobuf ErrorCode
 // value of the same name is 5 (P8). Drop the macro so the enum value is used (A58).
@@ -52,6 +58,7 @@ static_assert(fps::ERROR_NOT_AUTHENTICATED == 5, "ErrorCode::ERROR_NOT_AUTHENTIC
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -87,7 +94,8 @@ static void Sleep(int ms) { std::this_thread::sleep_for(std::chrono::millisecond
 // --- S14: test accounts. Every suite logs its clients in first (P8: no request works before).
 // Accounts are new per run: ID t<run>_<name>, nickname <name>-<run> (run = 6 random hex digits),
 // so runs never collide. They are written to the test database: start the server with
-// --db-name fps_test (A57). Nothing is deleted; empty it with TRUNCATE TABLE fps_test.accounts.
+// --db-name fps_test (A57). Nothing is deleted; empty it with
+// DELETE FROM fps_test.rankings; DELETE FROM fps_test.accounts; (see db/test_schema.sql).
 static std::string g_run;
 static const char* const kTestPassword = "test pass #1"; // Spaces and '#' are fine in passwords.
 static std::string TestId(const std::string& name) { return "t" + g_run + "_" + name; }
@@ -862,12 +870,19 @@ static std::wstring FindNextToExe(const std::wstring& name)
     return (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + name;
 }
 
-static ServerConfig Parse(const std::string& text, std::vector<std::string>* warnings)
+// Parses `text` as server.cfg (Parse) or game.cfg (ParseGame) content (S16, A74).
+static ServerConfig Parse(const std::string& text, std::vector<std::string>* warnings,
+                          ConfigFile file = ConfigFile::Server)
 {
     ServerConfig config;
     std::istringstream in(text);
-    ParseConfig(in, "test.cfg", &config, warnings);
+    ParseConfig(in, "test.cfg", file, &config, warnings);
     return config;
+}
+
+static ServerConfig ParseGame(const std::string& text, std::vector<std::string>* warnings)
+{
+    return Parse(text, warnings, ConfigFile::Game);
 }
 
 static void RunParserChecks()
@@ -919,17 +934,48 @@ static void RunParserChecks()
     w.clear();
     ServerConfig missing;
     missing.chat.historySize = 9;
-    CHECK(!LoadConfigFile(L"no_such_dir\\no_such.cfg", "no_such.cfg", &missing, &w) && w.empty() && missing.chat.historySize == 9);
+    CHECK(!LoadConfigFile(L"no_such_dir\\no_such.cfg", "no_such.cfg", ConfigFile::Server, &missing, &w) && w.empty()
+          && missing.chat.historySize == 9);
 
-    // The sample config (build.bat copies config\server.cfg next to this exe) parses
-    // cleanly and matches the defaults.
+    // S16 (A74): game.* and character.* keys belong in game.cfg, everything else in
+    // server.cfg. A key in the wrong file warns and is ignored; valid lines still apply.
+    w.clear();
+    c = Parse("chat.history_size = 4\ngame.tick_hz = 5\ncharacter.1.damage = 1\ngame.colour = red\n", &w);
+    CHECK(w.size() == 3 && c.chat.historySize == 4 && c.game.tickHz == 30 && c.game.characters[0].damage == 20);
+    CHECK(w.size() == 3 && w[0] == "test.cfg:2: 'game.tick_hz' belongs in game.cfg, ignored"
+          && w[1] == "test.cfg:3: 'character.1.damage' belongs in game.cfg, ignored"
+          && w[2].find("unknown key 'game.colour'") != std::string::npos);
+    w.clear();
+    c = ParseGame("game.tick_hz = 5\nchat.history_size = 4\nmatch.ongoing_ms = 1000\nlog.level = debug\n"
+                  "db.password = x\nsession.max_offline_ms = 20000\ncharacter.1.damage = 1\n", &w);
+    CHECK(w.size() == 5 && c.game.tickHz == 5 && c.game.characters[0].damage == 1 && c.chat.historySize == 20
+          && c.match.ongoingMs == 180000 && c.log.level == "info" && c.db.password.empty() && c.session.maxOfflineMs == 10000);
+    CHECK(w.size() == 5 && w[0] == "test.cfg:2: 'chat.history_size' belongs in server.cfg, ignored"
+          && w[3].find("test.cfg:5: 'db.password' belongs in server.cfg") == 0
+          && w[4].find("test.cfg:6:") == 0);
+
+    // The sample configs (build.bat copies config\server.cfg and config\game.cfg next to
+    // this exe) parse cleanly as their own kind and match the defaults.
     w.clear();
     ServerConfig sample;
     const std::wstring samplePath = FindNextToExe(L"server.cfg");
     std::printf("  sample config: %ls\n", samplePath.c_str());
-    CHECK(LoadConfigFile(samplePath, "server.cfg", &sample, &w) && w.empty());
+    CHECK(LoadConfigFile(samplePath, "server.cfg", ConfigFile::Server, &sample, &w) && w.empty());
     CHECK(sample.chat.rateLimitCount == 5 && sample.chat.rateLimitWindowMs == 5000 && sample.chat.historySize == 20);
-    CHECK(DescribeConfig(sample) == DescribeConfig(ServerConfig())); // Every setting, incl. match/game/characters.
+    const std::wstring gameSamplePath = FindNextToExe(L"game.cfg");
+    std::printf("  sample game config: %ls\n", gameSamplePath.c_str());
+    CHECK(LoadConfigFile(gameSamplePath, "game.cfg", ConfigFile::Game, &sample, &w) && w.empty());
+    for (const ConfigFile file : { ConfigFile::Server, ConfigFile::Game })
+        CHECK(DescribeConfig(sample, file) == DescribeConfig(ServerConfig(), file)); // Every setting, incl. characters.
+    // Each sample holds only its own kind of key: read as the other kind, every line warns.
+    ServerConfig crossed;
+    w.clear();
+    CHECK(LoadConfigFile(samplePath, "server.cfg", ConfigFile::Game, &crossed, &w) && w.size() == 12
+          && DescribeConfig(crossed, ConfigFile::Server) == DescribeConfig(ServerConfig(), ConfigFile::Server));
+    w.clear();
+    CHECK(LoadConfigFile(gameSamplePath, "game.cfg", ConfigFile::Server, &crossed, &w)
+          && w.size() == DescribeConfig(ServerConfig(), ConfigFile::Game).size()
+          && DescribeConfig(crossed, ConfigFile::Game) == DescribeConfig(ServerConfig(), ConfigFile::Game));
 }
 
 // --- S6/S7/M1: match and game settings, map, collision, bullets (no server needed) ---
@@ -954,28 +1000,34 @@ static void RunGameConfigChecks()
           && c3->fireIntervalMs == 120 && c3->reloadMs == 1800 && c3->damage == 10);
     CHECK(d.game.Character(0) == nullptr && d.game.Character(4) == nullptr);
 
-    // Numbers, text (spaces inside are kept), character keys.
+    // Numbers, text (spaces inside are kept), character keys. Match keys are in server.cfg,
+    // game and character keys in game.cfg (A74).
     std::vector<std::string> w;
-    ServerConfig c = Parse("match.starting_ms = 1500\ngame.bullet_speed = 12.5\ngame.bullet_radius=.25\n"
-                           "game.map_file = maps/test arena.map  # comment\ncharacter.2.name = Big Cube\n"
-                           "character.3.move_speed = 7\ncharacter.1.damage = 0\ngame.respawn_ms = 2500\n", &w);
+    ServerConfig c = Parse("match.starting_ms = 1500\n", &w);
+    CHECK(w.empty() && c.match.startingMs == 1500);
+    c = ParseGame("game.bullet_speed = 12.5\ngame.bullet_radius=.25\n"
+                  "game.map_file = maps/test arena.map  # comment\ncharacter.2.name = Big Cube\n"
+                  "character.3.move_speed = 7\ncharacter.1.damage = 0\ngame.respawn_ms = 2500\n", &w);
     CHECK(w.empty());
-    CHECK(c.match.startingMs == 1500 && c.game.bulletSpeed == 12.5 && c.game.bulletRadius == 0.25
+    CHECK(c.game.bulletSpeed == 12.5 && c.game.bulletRadius == 0.25
           && c.game.mapFile == "maps/test arena.map" && c.game.respawnMs == 2500);
     CHECK(c.game.characters[1].name == "Big Cube" && c.game.characters[2].moveSpeed == 7.0 && c.game.characters[0].damage == 0);
 
     // Bad values keep their defaults, one warning each.
     w.clear();
-    c = Parse("game.bullet_speed = -1\ngame.bullet_speed = 1e3\ngame.bullet_speed = 1.2.3\ngame.bullet_speed = .\n"
-              "game.bullet_speed = 1001\ngame.bullet_radius = 0\ncharacter.1.name =\ncharacter.1.name = 12345678901234567\n"
-              "character.4.name = Ghost\nmatch.ongoing_ms = 99\ngame.tick_hz = 0\ncharacter.2.max_hp = 1.5\n", &w);
-    CHECK(w.size() == 12);
+    c = ParseGame("game.bullet_speed = -1\ngame.bullet_speed = 1e3\ngame.bullet_speed = 1.2.3\ngame.bullet_speed = .\n"
+                  "game.bullet_speed = 1001\ngame.bullet_radius = 0\ncharacter.1.name =\ncharacter.1.name = 12345678901234567\n"
+                  "character.4.name = Ghost\ngame.tick_hz = 0\ncharacter.2.max_hp = 1.5\n", &w);
+    CHECK(w.size() == 11);
     CHECK(c.game.bulletSpeed == 25.0 && c.game.bulletRadius == 0.1 && c.game.characters[0].name == "Capsule"
-          && c.match.ongoingMs == 180000 && c.game.tickHz == 30 && c.game.characters[1].maxHp == 150);
-    CHECK(w.size() == 12 && w[0].find("expected a number 0.1-1000") != std::string::npos
+          && c.game.tickHz == 30 && c.game.characters[1].maxHp == 150);
+    CHECK(w.size() == 11 && w[0].find("expected a number 0.1-1000") != std::string::npos
           && w[6].find("expected text of 1-16 bytes") != std::string::npos
           && w[8].find("unknown key 'character.4.name'") != std::string::npos
-          && w[11].find("test.cfg:12:") == 0);
+          && w[10].find("test.cfg:11:") == 0);
+    w.clear();
+    c = Parse("match.ongoing_ms = 99\n", &w);
+    CHECK(w.size() == 1 && c.match.ongoingMs == 180000);
 
     // S10: log settings. Defaults, every level, a file path; bad levels keep the default.
     CHECK(d.log.level == "info" && d.log.file.empty());
@@ -1006,14 +1058,14 @@ static void RunGameConfigChecks()
     CHECK(w.empty() && c.db.host == "db.example" && c.db.port == 3307 && c.db.user == "game"
           && c.db.password == "p#ss word # not a comment" && c.db.name == "fps_test");
     bool hidden = true, shown = false;
-    for (const std::string& line : DescribeConfig(c))
+    for (const std::string& line : DescribeConfig(c, ConfigFile::Server))
     {
         hidden = hidden && line.find("p#ss") == std::string::npos;
         shown = shown || line == "db.password = (set)";
     }
     CHECK(hidden && shown);
     bool empty = false;
-    for (const std::string& line : DescribeConfig(d))
+    for (const std::string& line : DescribeConfig(d, ConfigFile::Server))
         empty = empty || line == "db.password = (empty)";
     CHECK(empty);
     w.clear();
@@ -1024,8 +1076,151 @@ static void RunGameConfigChecks()
     c = Parse("db.password = first\ndb.password =\n", &w); // A later empty value wins.
     CHECK(w.empty() && c.db.password.empty());
 
-    // Every setting is printed at startup.
-    CHECK(DescribeConfig(d).size() == 20 + 7 * kCharacterCount);
+    // S17: score points (game.cfg, A75): integers 0-100000; the key fixes the sign.
+    CHECK(d.game.killPoints == 10 && d.game.deathPoints == 5);
+    w.clear();
+    c = ParseGame("game.kill_points = 0\ngame.death_points = 100000\n", &w);
+    CHECK(w.empty() && c.game.killPoints == 0 && c.game.deathPoints == 100000);
+    w.clear();
+    c = ParseGame("game.kill_points = -1\ngame.kill_points = 100001\ngame.death_points = 2.5\ngame.death_points = -5\n", &w);
+    CHECK(w.size() == 4 && c.game.killPoints == 10 && c.game.deathPoints == 5);
+    CHECK(w.size() == 4 && w[0].find("expected an integer 0-100000") != std::string::npos);
+    w.clear();
+    c = Parse("game.kill_points = 50\n", &w);
+    CHECK(w.size() == 1 && w[0].find("belongs in game.cfg") != std::string::npos && c.game.killPoints == 10);
+
+    // Every setting is printed at startup, each with its own file (S16): server.cfg has
+    // log 2, db 5, chat 3, match 3, session 1; game.cfg has game 9 (S17: + 2 points) and 7
+    // per character.
+    CHECK(DescribeConfig(d, ConfigFile::Server).size() == 14);
+    CHECK(DescribeConfig(d, ConfigFile::Game).size() == 9 + 7 * kCharacterCount);
+    bool split = true;
+    for (const std::string& line : DescribeConfig(d, ConfigFile::Server))
+        split = split && line.compare(0, 5, "game.") != 0 && line.compare(0, 10, "character.") != 0;
+    for (const std::string& line : DescribeConfig(d, ConfigFile::Game))
+        split = split && (line.compare(0, 5, "game.") == 0 || line.compare(0, 10, "character.") == 0);
+    CHECK(split);
+
+    // Every setting has a file (A87): a row whose key prefix FileOf does not list would be
+    // ConfigFile::Invalid and could never be set from any file.
+    const std::vector<std::string> unassigned = DescribeConfig(d, ConfigFile::Invalid);
+    for (const std::string& line : unassigned)
+        std::printf("  setting without a config file: %s\n", line.c_str());
+    CHECK(unassigned.empty());
+    CHECK(std::string(ConfigFileName(ConfigFile::Server)) == "server.cfg"
+          && std::string(ConfigFileName(ConfigFile::Game)) == "game.cfg"
+          && std::string(ConfigFileName(ConfigFile::Invalid)) == "no config file");
+}
+
+// --- S17: ranking score rules (no server needed) ---
+
+static void RunScoringChecks()
+{
+    std::printf("[S17] scoring rules\n");
+    const ScoreRules rules; // The game.cfg defaults: +10 per kill, -5 per death.
+    CHECK(rules.killPoints == 10 && rules.deathPoints == 5);
+
+    // A kill: the victim loses death points and gains a death, the killer gains points and a kill.
+    ScoreBook book;
+    ScoreDeath(rules, 1, 2, &book);
+    const ScoreDelta* victim = book.Find(1);
+    const ScoreDelta* killer = book.Find(2);
+    CHECK(book.Size() == 2 && victim && victim->score == -5 && victim->kills == 0 && victim->deaths == 1);
+    CHECK(killer && killer->score == 10 && killer->kills == 1 && killer->deaths == 0);
+    // A death without a killer (falling) still costs points (A76).
+    ScoreDeath(rules, 1, 0, &book);
+    CHECK(book.Size() == 2 && book.Find(1)->score == -10 && book.Find(1)->deaths == 2 && book.Find(1)->kills == 0);
+    // No floor: below zero.
+    ScoreBook negative;
+    for (int i = 0; i < 3; ++i)
+        ScoreDeath(rules, 7, 0, &negative);
+    CHECK(negative.Size() == 1 && negative.Find(7)->score == -15 && negative.Find(7)->deaths == 3);
+    // An old bullet of the same account hitting its new session (kicked, logged in again): a
+    // death, no kill (A80).
+    ScoreBook self;
+    ScoreDeath(rules, 3, 3, &self);
+    CHECK(self.Size() == 1 && self.Find(3)->score == -5 && self.Find(3)->kills == 0 && self.Find(3)->deaths == 1);
+    // Account 0 (no account) is never scored.
+    ScoreBook none;
+    ScoreDeath(rules, 0, 0, &none);
+    CHECK(none.Empty());
+    ScoreDeath(rules, 0, 4, &none);
+    CHECK(none.Size() == 1 && none.Find(4)->score == 10 && none.Find(4)->kills == 1);
+    // Points come from game.cfg; zero kill points still count the kill.
+    ScoreRules custom;
+    custom.killPoints = 0;
+    custom.deathPoints = 100000;
+    ScoreBook big;
+    ScoreDeath(custom, 5, 6, &big);
+    CHECK(big.Find(5)->score == -100000 && big.Find(6)->score == 0 && big.Find(6)->kills == 1);
+    // Merging adds per account (the ranking worker merges deltas while the DB is down).
+    ScoreBook merged;
+    merged.Merge(book);
+    merged.Merge(negative);
+    merged.Merge(book);
+    CHECK(merged.Size() == 3 && merged.Find(1)->score == -20 && merged.Find(1)->deaths == 4
+          && merged.Find(2)->score == 20 && merged.Find(2)->kills == 2 && merged.Find(7)->score == -15);
+    merged.Add(9, ScoreDelta()); // A zero delta adds no entry.
+    CHECK(merged.Size() == 3 && merged.Find(9) == nullptr);
+}
+
+// --- S18: writing pending scores with retries (no server needed) ---
+
+static void RunFlushChecks()
+{
+    std::printf("[S18] pending score writes\n");
+    const ScoreRules rules;
+    ScoreBook pending;
+    ScoreDeath(rules, 10, 11, &pending); // 10: -5/0/1, 11: +10/1/0
+    ScoreDeath(rules, 12, 0, &pending);  // 12: -5/0/1
+
+    // A fake table: what reached the DB per account. `down` makes every write fail.
+    std::map<std::uint32_t, ScoreDelta> stored;
+    bool down = true;
+    int calls = 0;
+    auto write = [&](std::uint32_t accountId, const ScoreDelta& delta) {
+        ++calls;
+        if (accountId == 99)
+            return ScoreWrite::Drop; // e.g. the account was deleted
+        if (down)
+            return ScoreWrite::Retry;
+        stored[accountId].score += delta.score;
+        stored[accountId].kills += delta.kills;
+        stored[accountId].deaths += delta.deaths;
+        return ScoreWrite::Ok;
+    };
+
+    // DB down: the first write fails, nothing is removed, nothing more is tried.
+    FlushStats stats = FlushScores(&pending, write);
+    CHECK(stats.written == 0 && stats.dropped == 0 && calls == 1 && pending.Size() == 3 && stored.empty());
+    // New deaths while down merge into the waiting deltas (one entry per account).
+    ScoreBook later;
+    ScoreDeath(rules, 11, 10, &later);   // 11 dies to 10
+    ScoreDeath(rules, 11, 0, &later);    // and falls
+    later.Add(99, ScoreDelta{ 4, 1, 0 }); // an account that no longer exists
+    pending.Merge(later);
+    CHECK(pending.Size() == 4 && pending.Find(10)->score == 5 && pending.Find(10)->kills == 1
+          && pending.Find(11)->score == 0 && pending.Find(11)->kills == 1 && pending.Find(11)->deaths == 2);
+    // DB back: everything is written once, with the merged totals; the dropped one is gone too.
+    down = false;
+    calls = 0;
+    stats = FlushScores(&pending, write);
+    CHECK(stats.written == 3 && stats.dropped == 1 && calls == 4 && pending.Empty());
+    CHECK(stored[10].score == 5 && stored[10].kills == 1 && stored[10].deaths == 1);
+    CHECK(stored[11].score == 0 && stored[11].kills == 1 && stored[11].deaths == 2);
+    CHECK(stored[12].score == -5 && stored[12].deaths == 1 && stored.count(99) == 0);
+    // A failure in the middle keeps the failed entry and the rest, in account order.
+    ScoreBook partial;
+    for (std::uint32_t id = 1; id <= 4; ++id)
+        partial.Add(id, ScoreDelta{ -1, 0, 1 });
+    int left = 2;
+    stats = FlushScores(&partial, [&](std::uint32_t, const ScoreDelta&) { return left-- > 0 ? ScoreWrite::Ok : ScoreWrite::Retry; });
+    CHECK(stats.written == 2 && partial.Size() == 2 && partial.Find(3) != nullptr && partial.Find(4) != nullptr);
+    // An empty book writes nothing.
+    ScoreBook empty;
+    calls = 0;
+    stats = FlushScores(&empty, write);
+    CHECK(stats.written == 0 && calls == 0);
 }
 
 // --- S13/S14: account rules, UTF-8, PBKDF2 (no server needed) ---
@@ -1287,6 +1482,106 @@ static void RunCollisionChecks()
     CHECK(step.outcome == BulletStep::Expired);
 }
 
+// --- S18: rankings rows in fps_test, read with the test client's own connection (A81) ---
+
+static MYSQL* g_db = nullptr;
+
+// Connects to fps_test with the host, port, user and password of config\db.local.cfg (found
+// from the current folder or the exe: ..\..\config\). The password is never printed.
+static bool OpenTestDb()
+{
+    if (g_db != nullptr)
+        return true;
+    std::wstring path = L"..\\..\\config\\db.local.cfg";
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        path = FindNextToExe(L"..\\..\\config\\db.local.cfg");
+    ServerConfig cfg;
+    std::vector<std::string> warnings;
+    if (!LoadConfigFile(path, "db.local.cfg", ConfigFile::Server, &cfg, &warnings))
+    {
+        std::printf("  cannot read %ls (DB credentials)\n", path.c_str());
+        return false;
+    }
+    g_db = mysql_init(nullptr);
+    const unsigned int timeoutS = 5;
+    mysql_options(g_db, MYSQL_SET_CHARSET_NAME, "utf8mb4");
+    mysql_options(g_db, MYSQL_OPT_CONNECT_TIMEOUT, &timeoutS);
+    if (mysql_real_connect(g_db, cfg.db.host.c_str(), cfg.db.user.c_str(), cfg.db.password.c_str(), "fps_test",
+                           cfg.db.port, nullptr, 0) == nullptr)
+    {
+        std::printf("  cannot connect to fps_test: %u %s\n", mysql_errno(g_db), mysql_error(g_db));
+        mysql_close(g_db);
+        g_db = nullptr;
+        return false;
+    }
+    return true;
+}
+
+struct RankingRow
+{
+    long long score = 0, kills = 0, deaths = 0;
+};
+
+// 1 = row found, 0 = no row, -1 = error (printed).
+static int ReadRanking(const std::string& loginId, RankingRow* out)
+{
+    static const char* const kSql =
+        "SELECT r.score, r.kills, r.deaths FROM rankings r JOIN accounts a ON a.account_id = r.account_id "
+        "WHERE a.login_id = ?";
+    MYSQL_STMT* stmt = mysql_stmt_init(g_db);
+    MYSQL_BIND param[1] = {}, result[3] = {};
+    unsigned long idLength = static_cast<unsigned long>(loginId.size());
+    param[0].buffer_type = MYSQL_TYPE_STRING;
+    param[0].buffer = const_cast<char*>(loginId.data());
+    param[0].buffer_length = idLength;
+    param[0].length = &idLength;
+    long long* fields[3] = { &out->score, &out->kills, &out->deaths };
+    for (int i = 0; i < 3; ++i)
+    {
+        result[i].buffer_type = MYSQL_TYPE_LONGLONG;
+        result[i].buffer = fields[i];
+    }
+    int found = -1;
+    if (stmt != nullptr && mysql_stmt_prepare(stmt, kSql, static_cast<unsigned long>(std::strlen(kSql))) == 0
+        && mysql_stmt_bind_param(stmt, param) == 0 && mysql_stmt_execute(stmt) == 0
+        && mysql_stmt_bind_result(stmt, result) == 0)
+    {
+        const int fetched = mysql_stmt_fetch(stmt);
+        found = fetched == 0 ? 1 : fetched == MYSQL_NO_DATA ? 0 : -1;
+    }
+    if (found < 0)
+        std::printf("  rankings query failed: %s\n", stmt != nullptr ? mysql_stmt_error(stmt) : "mysql_stmt_init");
+    if (stmt != nullptr)
+        mysql_stmt_close(stmt);
+    return found;
+}
+
+// Waits up to timeoutMs for the account's row to equal the expected totals (the server
+// writes on its own thread, a moment after each death). expectRow false: no row at all.
+static bool RankingIs(const std::string& name, bool expectRow, long long score, long long kills, long long deaths,
+                      int timeoutMs = 3000)
+{
+    const auto start = std::chrono::steady_clock::now();
+    RankingRow row;
+    int found = -1;
+    for (;;)
+    {
+        row = RankingRow();
+        found = ReadRanking(TestId(name), &row);
+        const bool match = expectRow ? found == 1 && row.score == score && row.kills == kills && row.deaths == deaths
+                                     : found == 0;
+        if (match)
+            return true;
+        if (found < 0 || MsSince(start) >= timeoutMs)
+            break;
+        Sleep(100);
+    }
+    std::printf("  rankings %s: %s score %lld kills %lld deaths %lld; expected %s %lld/%lld/%lld\n", name.c_str(),
+                found == 1 ? "row" : found == 0 ? "no row" : "error", row.score, row.kills, row.deaths,
+                expectRow ? "row" : "no row", score, kills, deaths);
+    return false;
+}
+
 // --- T3: match loop and gameplay against a server started with match.cfg (S6, S7) ---
 
 static std::vector<Client*> g_keepAlive;
@@ -1425,18 +1720,21 @@ static bool StampOk(const MatchState& state)
     return ok;
 }
 
-static void RunMatchSuite(const std::string& cfgArg)
+static void RunMatchSuite(const std::string& cfgArg, const std::string& gameCfgArg)
 {
     const std::wstring cfgPath(cfgArg.begin(), cfgArg.end()); // ASCII paths only (test tool).
+    const std::wstring gameCfgPath(gameCfgArg.begin(), gameCfgArg.end());
     ServerConfig cfg;
     std::vector<std::string> warnings;
-    std::printf("[S6/S7] match loop and gameplay (config %s)\n", cfgArg.c_str());
-    CHECK(LoadConfigFile(cfgPath, cfgArg, &cfg, &warnings) && warnings.empty());
+    std::printf("[S6/S7] match loop and gameplay (config %s, game config %s)\n", cfgArg.c_str(), gameCfgArg.c_str());
+    CHECK(LoadConfigFile(cfgPath, cfgArg, ConfigFile::Server, &cfg, &warnings) && warnings.empty());
+    CHECK(LoadConfigFile(gameCfgPath, gameCfgArg, ConfigFile::Game, &cfg, &warnings) && warnings.empty());
     const MatchConfig& mc = cfg.match;
     const GameplayConfig& gc = cfg.game;
     MapData map;
     std::vector<std::string> errors;
-    const std::wstring mapPath = FolderOf(cfgPath) + std::wstring(gc.mapFile.begin(), gc.mapFile.end());
+    // game.map_file is relative to game.cfg (A74).
+    const std::wstring mapPath = FolderOf(gameCfgPath) + std::wstring(gc.mapFile.begin(), gc.mapFile.end());
     CHECK(LoadMapFile(mapPath, gc.mapFile, &map, &errors) && map.spawns.size() == 2);
     if (g_fail != 0)
         return;
@@ -1732,6 +2030,44 @@ static void RunMatchSuite(const std::string& cfgArg)
     r = d.Request(State(ROLE_PLAYER, 1));
     CHECK(r.res_set_lobby_state().result() == ROOM_OK);
     CHECK(Expect(o, Envelope::kResSpawnPush, 1000, push, [&](const Envelope& x) { return x.res_spawn_push().player().player_id() == daveId; }));
+
+    // --- S17 (A76): a bullet scores for its shooter's account even after the shooter left ---
+    // Dave and Bob move apart (both last moved long enough ago for the jump), Dave hits Bob
+    // (Cone, 75 hp) once, fires again and leaves the room at once; the second bullet kills Bob.
+    // The kill push names Dave's player id; S18 checks the points in MySQL.
+    {
+        Sleep(1100); // Dave spawned just now: allows 5 * 1.5 * 1.1 + 0.5 = 8.75 m.
+        const Float3 pd = { -5.0f, 0.0f, 0.0f };   // <= 7.1 m from either spawn.
+        const Float3 pbFar = { -5.0f, 0.0f, 9.0f }; // 9 m north of Dave, 5 m west of the spawns.
+        SendInput(d, Move(pd, 0.0f, 1));
+        SendInput(b, Move(pbFar, 180.0f, 1));
+        const bool placed = SnapshotOf(o, daveId, &st) && Near(st.position().x(), pd.x) && Near(st.position().z(), pd.z)
+                            && SnapshotOf(o, bobId, &st) && Near(st.position().x(), pbFar.x) && Near(st.position().z(), pbFar.z)
+                            && st.alive() && st.hp() == gc.characters[2].maxHp;
+        CHECK(placed);
+        const Float3 eyeD = pd + Float3(0, kEyeHeight, 0);
+        const Float3 atBobFar = pbFar + Float3(0, 1.0f, 0) - eyeD;
+        if (placed)
+        {
+            d.SendRaw(Fire(eyeD, atBobFar, 1).SerializeAsString());
+            const auto daveShotAt = std::chrono::steady_clock::now();
+            CHECK(Expect(o, Envelope::kResHitPush, 2000, push, [&](const Envelope& x) { return x.res_hit_push().victim_id() == bobId; })
+                  && push.res_hit_push().hp_after() == gc.characters[2].maxHp - damage1);
+            while (MsSince(daveShotAt) < fireWaitMs)
+                Sleep(10);
+            d.SendRaw(Fire(eyeD, atBobFar, 2).SerializeAsString());
+            const auto secondShotAt = std::chrono::steady_clock::now();
+            CHECK(d.Request(Leave()).res_leave_room().result() == ROOM_OK);
+            const long long leftAfterMs = MsSince(secondShotAt);
+            // Dave's leave push comes first, then the hit and the death credited to him.
+            CHECK(Expect(o, Envelope::kResLeaveRoomPush, 1000, push, [&](const Envelope& x) { return x.res_leave_room_push().player_id() == daveId; }));
+            CHECK(Expect(o, Envelope::kResDeathPush, 2000, push) && push.res_death_push().victim_id() == bobId
+                  && push.res_death_push().killer_id() == daveId);
+            std::printf("  shooter left %lld ms after firing; the kill came %lld ms after the shot\n", leftAfterMs, MsSince(secondShotAt));
+            CHECK(leftAfterMs < 250); // The bullet needs ~360 ms for 9 m at 25 m/s.
+        }
+    }
+
     // A late joiner sees the running match.
     r = e.Request(Join(roomId));
     CHECK(r.res_join_room().result() == ROOM_OK && r.res_join_room().match().phase() == PHASE_ONGOING
@@ -1747,17 +2083,17 @@ static void RunMatchSuite(const std::string& cfgArg)
     const MatchState finished = push.res_match_state_push().state();
     CHECK(finished.phase() == PHASE_FINISHED && StampOk(finished));
     CHECK(MsSince(ongoingAt) + 200 >= mc.ongoingMs);
-    // alice 1 kill 1 death; dave 0/0; bob 0/1. Not carol (left), olive or erin (never spawned).
-    CHECK(finished.results_size() == 3);
-    if (finished.results_size() == 3)
+    // alice 1 kill 1 death; bob 0/2 (his second death was Dave's kill after Dave left, so no
+    // kill is listed for it). Not carol or dave (left), olive or erin (never spawned).
+    // MatchResultEntry.score stays 0 in this milestone (no proto change; the ranking is in MySQL).
+    CHECK(finished.results_size() == 2);
+    if (finished.results_size() == 2)
     {
         const MatchResultEntry& r0 = finished.results(0);
         const MatchResultEntry& r1 = finished.results(1);
-        const MatchResultEntry& r2 = finished.results(2);
         CHECK(r0.player_id() == aliceId && r0.display_name() == a.nick && r0.kills() == 1 && r0.deaths() == 1
               && r0.character_id() == 1 && r0.score() == 0 && r0.rank() == 0);
-        CHECK(r1.player_id() == daveId && r1.kills() == 0 && r1.deaths() == 0 && r1.character_id() == 1);
-        CHECK(r2.player_id() == bobId && r2.kills() == 0 && r2.deaths() == 1 && r2.character_id() == 3);
+        CHECK(r1.player_id() == bobId && r1.kills() == 0 && r1.deaths() == 2 && r1.character_id() == 3 && r1.score() == 0);
     }
     CHECK(Expect(o, Envelope::kResLobbyStatePush, 1000, push, [&](const Envelope& x) { return x.res_lobby_state_push().player().player_id() == aliceId; })
           && push.res_lobby_state_push().player().role() == ROLE_SPECTATOR && !push.res_lobby_state_push().player().has_pending_change());
@@ -1767,7 +2103,7 @@ static void RunMatchSuite(const std::string& cfgArg)
     CHECK(NoneOf(o, Envelope::kResSnapshotPush, 600));
     CHECK(g_seen[Envelope::kResBulletPush] == 0 && g_seen[Envelope::kResSpawnPush] == 0);
     r = e.Request(Join(roomId));
-    CHECK(r.res_join_room().match().phase() == PHASE_FINISHED && r.res_join_room().match().results_size() == 3);
+    CHECK(r.res_join_room().match().phase() == PHASE_FINISHED && r.res_join_room().match().results_size() == 2);
     CHECK(StampOk(r.res_join_room().match())); // A join reply during FINISHED is stamped when built, after the push.
     CHECK(e.Request(Leave()).res_leave_room().result() == ROOM_OK);
 
@@ -1786,6 +2122,24 @@ static void RunMatchSuite(const std::string& cfgArg)
         client->Request(Leave());
     g_keepAlive.clear();
     g_skipGamePushes = true;
+
+    // --- S18: lifetime scores in the rankings table of fps_test (A76, A77) ---
+    // With match_game.cfg's points (kill +kp, death -dp): alice 1 kill and 1 fall; bob 2 deaths,
+    // so below zero; carol 1 fall; dave the kill that landed after he left; olive and erin
+    // never died or killed, so they have no row.
+    std::printf("[S18] rankings rows in fps_test (kill +%d, death -%d)\n", gc.killPoints, gc.deathPoints);
+    CHECK(gc.killPoints == 7 && gc.deathPoints == 3); // Not the defaults: the server must use game.cfg.
+    const bool dbOpen = OpenTestDb();
+    CHECK(dbOpen);
+    if (!dbOpen)
+        return;
+    const long long kp = gc.killPoints, dp = gc.deathPoints;
+    CHECK(RankingIs("alice", true, kp - dp, 1, 1));
+    CHECK(RankingIs("bob", true, -2 * dp, 0, 2));
+    CHECK(RankingIs("carol", true, -dp, 0, 1));
+    CHECK(RankingIs("dave", true, kp, 1, 0));
+    CHECK(RankingIs("olive", false, 0, 0, 0, 0));
+    CHECK(RankingIs("erin", false, 0, 0, 0, 0));
 }
 
 
@@ -1801,6 +2155,9 @@ static void RunLimitsSuite(std::uint32_t count, std::int64_t windowMs, std::uint
     Envelope r = a.Request(Create("Limits", 0));
     CHECK(r.res_create_room().result() == ROOM_OK);
     const std::uint32_t roomId = r.res_create_room().room().room_id();
+    // S16 (A74): limits.cfg sets game.bullet_speed = 1, which belongs in game.cfg, so the
+    // server ignores it and uses game.cfg next to limits.cfg (the sample: 25 m/s).
+    CHECK(r.res_create_room().game().bullet_speed() == 25.0f);
 
     // Exactly `count` accepted, then limited.
     std::uint32_t sent = 0;
@@ -1860,8 +2217,9 @@ static int Usage()
                 "  test_client <pub port> <router port>       full suite (server with the default config)\n"
                 "  test_client <pub port> <router port> --limits <count> <window_ms> <history>\n"
                 "                                             chat limits of a server started with a custom config\n"
-                "  test_client <pub port> <router port> --match <cfg>\n"
-                "                                             match loop and gameplay of a server started with --config <cfg>\n"
+                "  test_client <pub port> <router port> --match <cfg> <game cfg>\n"
+                "                                             match loop and gameplay of a server started with\n"
+                "                                             --config <cfg> --game-config <game cfg>\n"
                 "  test_client --parser                       config, map, collision and bullet checks only (no server)\n");
     return 2;
 }
@@ -1873,13 +2231,15 @@ int main(int argc, char** argv)
     RunMapChecks();
     RunCollisionChecks();
     RunAuthRuleChecks();
+    RunScoringChecks();
+    RunFlushChecks();
     if (argc == 2 && std::string(argv[1]) == "--parser")
     {
         std::printf("passed %d, failed %d\n", g_pass, g_fail);
         return g_fail == 0 ? 0 : 1;
     }
     const bool limits = argc == 7 && std::string(argv[3]) == "--limits";
-    const bool match = argc == 5 && std::string(argv[3]) == "--match";
+    const bool match = argc == 6 && std::string(argv[3]) == "--match";
     if (argc != 3 && !limits && !match)
         return Usage();
     {
@@ -1893,13 +2253,15 @@ int main(int argc, char** argv)
     g_router = std::string("tcp://127.0.0.1:") + argv[2];
 
     if (match)
-        RunMatchSuite(argv[4]);
+        RunMatchSuite(argv[4], argv[5]);
     else if (limits)
         RunLimitsSuite(static_cast<std::uint32_t>(std::stoul(argv[4])), std::stoll(argv[5]),
                        static_cast<std::uint32_t>(std::stoul(argv[6])));
     else
         RunDefaultSuite();
 
+    if (g_db != nullptr)
+        mysql_close(g_db);
     std::printf("passed %d, failed %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

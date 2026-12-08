@@ -39,6 +39,7 @@ namespace fps
     struct Member
     {
         PlayerInfo info;  // Role, character, pending change (as sent to clients).
+        std::uint32_t accountId = 0; // Ranking score goes to the account (S17, A76), never shown to clients.
         // Per match; reset when STARTING begins.
         std::uint32_t kills = 0;
         std::uint32_t deaths = 0;

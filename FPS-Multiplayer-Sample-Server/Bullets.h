@@ -30,6 +30,7 @@ namespace fps
     {
         std::uint32_t id = 0;
         std::uint32_t ownerId = 0;
+        std::uint32_t ownerAccountId = 0; // Gets the kill points (S17, A76), even if the owner left. Set by Game.
         std::uint32_t shotSeq = 0;
         std::int32_t damage = 0;  // Set by the shooter's character when fired.
         Float3 position;

@@ -34,9 +34,11 @@ namespace fps
 
     // --- RoomManager ---
 
-    RoomManager::RoomManager(Transport& transport, const ServerConfig& config, const MapData& map, AuthWorker& auth)
+    RoomManager::RoomManager(Transport& transport, const ServerConfig& config, const MapData& map, AuthWorker& auth,
+                             RankingWorker& ranking)
         : transport_(transport), auth_(auth), chatConfig_(config.chat), sessionConfig_(config.session),
-          game_(transport, config.match, config.game, map, [this] { roomListDirty_ = true; })
+          game_(transport, config.match, config.game, map, [this] { roomListDirty_ = true; },
+                [&ranking](const ScoreBook& score) { ranking.Add(score); })
     {
     }
 
@@ -213,6 +215,7 @@ namespace fps
             member.info.set_player_id(session.playerId);
             member.info.set_display_name(session.nickname); // D2: the account's nickname, never the login ID.
             member.info.set_role(ROLE_SPECTATOR);
+            member.accountId = session.accountId; // Ranking score (S17).
             room.members.push_back(member);
             session.roomId = room.id;
             LOG_INFO("room") << "player " << session.playerId << " created room " << room.id << " \"" << room.name << "\"";
@@ -254,6 +257,7 @@ namespace fps
             member.info.set_player_id(session.playerId);
             member.info.set_display_name(session.nickname);
             member.info.set_role(ROLE_SPECTATOR);
+            member.accountId = session.accountId;
             room.members.push_back(member);
             session.roomId = room.id;
 

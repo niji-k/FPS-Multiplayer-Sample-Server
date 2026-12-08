@@ -1,6 +1,7 @@
 #include "Config.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <locale>
@@ -206,6 +207,12 @@ namespace fps
                 s.push_back(TextSetting("game.map_file", 1, 1024,
                     [](ServerConfig& c, const std::string& v) { c.game.mapFile = v; },
                     [](const ServerConfig& c) { return c.game.mapFile; }));
+                s.push_back(IntSetting("game.kill_points", 0, 100000,
+                    [](ServerConfig& c, std::int64_t v) { c.game.killPoints = static_cast<std::int32_t>(v); },
+                    [](const ServerConfig& c) { return static_cast<std::int64_t>(c.game.killPoints); }));
+                s.push_back(IntSetting("game.death_points", 0, 100000,
+                    [](ServerConfig& c, std::int64_t v) { c.game.deathPoints = static_cast<std::int32_t>(v); },
+                    [](const ServerConfig& c) { return static_cast<std::int64_t>(c.game.deathPoints); }));
 
                 s.push_back(IntSetting("session.max_offline_ms", 10 * 1000, 180 * 1000,
                     [](ServerConfig& c, std::int64_t v) { c.session.maxOfflineMs = static_cast<std::uint32_t>(v); },
@@ -242,6 +249,27 @@ namespace fps
             return settings;
         }
 
+        bool StartsWith(const std::string& text, const char* prefix)
+        {
+            return text.compare(0, std::strlen(prefix), prefix) == 0;
+        }
+
+        // Which file a key belongs in (A74, A87). Every prefix is listed: a key with a prefix
+        // not listed here is Invalid, never silently server.cfg. The test client checks that
+        // no row of Settings() is Invalid, so a new prefix must be added here.
+        ConfigFile FileOf(const std::string& key)
+        {
+            static const char* const serverPrefixes[] = { "log.", "db.", "chat.", "match.", "session." };
+            static const char* const gamePrefixes[] = { "game.", "character." };
+            for (const char* prefix : serverPrefixes)
+                if (StartsWith(key, prefix))
+                    return ConfigFile::Server;
+            for (const char* prefix : gamePrefixes)
+                if (StartsWith(key, prefix))
+                    return ConfigFile::Game;
+            return ConfigFile::Invalid;
+        }
+
         std::string Expected(const Setting& setting)
         {
             std::ostringstream out;
@@ -269,7 +297,20 @@ namespace fps
         }
     }
 
-    void ParseConfig(std::istream& in, const std::string& sourceName, ServerConfig* config,
+    const char* ConfigFileName(ConfigFile file)
+    {
+        switch (file)
+        {
+        case ConfigFile::Server:
+            return "server.cfg";
+        case ConfigFile::Game:
+            return "game.cfg";
+        default:
+            return "no config file";
+        }
+    }
+
+    void ParseConfig(std::istream& in, const std::string& sourceName, ConfigFile file, ServerConfig* config,
                      std::vector<std::string>* warnings)
     {
         std::string line;
@@ -302,6 +343,17 @@ namespace fps
             if (setting == nullptr)
             {
                 warnings->push_back(where + "unknown key '" + key + "', ignored");
+                continue;
+            }
+            if (FileOf(key) == ConfigFile::Invalid)
+            {
+                // A settings row whose prefix FileOf does not list (a server bug, caught by the test client).
+                warnings->push_back(where + "'" + key + "' has no config file assigned, ignored");
+                continue;
+            }
+            if (FileOf(key) != file)
+            {
+                warnings->push_back(where + "'" + key + "' belongs in " + ConfigFileName(FileOf(key)) + ", ignored");
                 continue;
             }
 
@@ -339,23 +391,37 @@ namespace fps
         }
     }
 
-    bool LoadConfigFile(const std::wstring& path, const std::string& sourceName, ServerConfig* config,
-                        std::vector<std::string>* warnings)
+    bool LoadConfigFile(const std::wstring& path, const std::string& sourceName, ConfigFile file,
+                        ServerConfig* config, std::vector<std::string>* warnings)
     {
         // MSVC's ifstream accepts wide paths, so non-ASCII folders work.
         std::ifstream in(path.c_str());
         if (!in)
             return false;
-        ParseConfig(in, sourceName, config, warnings);
+        ParseConfig(in, sourceName, file, config, warnings);
         return true;
     }
 
-    std::vector<std::string> DescribeConfig(const ServerConfig& config)
+    std::vector<std::string> DescribeConfig(const ServerConfig& config, ConfigFile file)
     {
         std::vector<std::string> lines;
         for (const Setting& setting : Settings())
-            lines.push_back(setting.key + " = "
-                            + (setting.secret ? (setting.get(config).empty() ? "(empty)" : "(set)") : setting.get(config)));
+            if (FileOf(setting.key) == file)
+            {
+                if (setting.secret)
+                {
+                    lines.push_back(
+                        setting.key + 
+                        " = " + 
+                        (setting.get(config).empty() ? "(empty)" : "(set)")
+                    );
+                }
+                else 
+                {
+                    lines.push_back(setting.key + " = " + setting.get(config));
+                }
+
+            }
         return lines;
     }
 }

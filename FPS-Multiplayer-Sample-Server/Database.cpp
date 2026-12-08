@@ -26,6 +26,23 @@ namespace fps
             "SELECT account_id, nickname, pw_hash, pw_salt, pw_iterations FROM accounts WHERE login_id = ?";
         const char* const kTouchSql =
             "UPDATE accounts SET last_login_at = CURRENT_TIMESTAMP WHERE account_id = ?";
+        // Delta upsert (A77). A new row starts at 0, so its values are the deltas clamped to the
+        // column ranges (done before binding); an existing row adds them in BIGINT and clamps.
+        const char* const kRankSql =
+            "INSERT INTO rankings (account_id, score, kills, deaths) VALUES (?, ?, ?, ?) "
+            "ON DUPLICATE KEY UPDATE "
+            "score = GREATEST(-2147483648, LEAST(2147483647, score + ?)), "
+            "kills = LEAST(4294967295, kills + ?), "
+            "deaths = LEAST(4294967295, deaths + ?)";
+
+        constexpr std::int64_t kMinScore = -2147483647LL - 1;
+        constexpr std::int64_t kMaxScore = 2147483647LL;
+        constexpr std::int64_t kMaxCount = 4294967295LL;
+
+        inline std::int64_t Clamp(std::int64_t value, std::int64_t low, std::int64_t high)
+        {
+            return value < low ? low : value > high ? high : value;
+        }
 
         // Nickname column: 16 characters of up to 4 bytes.
         constexpr std::size_t kNicknameBufferBytes = 64;
@@ -72,6 +89,13 @@ namespace fps
             bind.buffer = value;
             bind.is_unsigned = true;
         }
+
+        void BindInt64(MYSQL_BIND& bind, std::int64_t* value)
+        {
+            std::memset(&bind, 0, sizeof bind);
+            bind.buffer_type = MYSQL_TYPE_LONGLONG;
+            bind.buffer = value;
+        }
     }
 
     bool Database::InitLibrary()
@@ -84,7 +108,7 @@ namespace fps
         mysql_thread_end();
     }
 
-    Database::Database(const DbConfig& config) : config_(config)
+    Database::Database(const DbConfig& config, const char* purpose) : config_(config), purpose_(purpose)
     {
     }
 
@@ -95,7 +119,7 @@ namespace fps
 
     void Database::Close()
     {
-        MYSQL_STMT** statements[] = { &insert_, &find_, &touch_ };
+        MYSQL_STMT** statements[] = { &insert_, &find_, &touch_, &rank_ };
         for (MYSQL_STMT** stmt : statements)
         {
             if (*stmt != nullptr)
@@ -117,10 +141,32 @@ namespace fps
         }
         if (mysql_stmt_prepare(*stmt, sql, static_cast<unsigned long>(std::strlen(sql))) != 0)
         {
-            lastError_ = std::string("prepare failed: ") + mysql_stmt_error(*stmt);
+            lastError_ = std::string("prepare failed: ") + std::to_string(mysql_stmt_errno(*stmt)) + ' '
+                         + mysql_stmt_error(*stmt);
             return false;
         }
         return true;
+    }
+
+    bool Database::Ready(MYSQL_STMT** stmt, const char* sql)
+    {
+        if (!Connect())
+            return false;
+        if (*stmt != nullptr)
+            return true;
+        if (Prepare(stmt, sql))
+            return true;
+        const unsigned int code = *stmt != nullptr ? mysql_stmt_errno(*stmt) : 0;
+        if (*stmt != nullptr)
+            mysql_stmt_close(*stmt);
+        *stmt = nullptr; // Prepared again on the next use (e.g. once the table exists).
+        if (IsConnectionError(code))
+        {
+            LOG_WARN("db") << purpose_ << " connection lost: " << lastError_;
+            Close();
+            nextConnectMs_ = 0;
+        }
+        return false;
     }
 
     bool Database::Connect()
@@ -150,12 +196,7 @@ namespace fps
             Close();
             return false;
         }
-        if (!Prepare(&insert_, kInsertSql) || !Prepare(&find_, kFindSql) || !Prepare(&touch_, kTouchSql))
-        {
-            Close();
-            return false;
-        }
-        LOG_INFO("db") << "connected to " << config_.host << ':' << config_.port << '/' << config_.name
+        LOG_INFO("db") << purpose_ << " connection: connected to " << config_.host << ':' << config_.port << '/' << config_.name
                        << " (MySQL " << mysql_get_server_info(conn_) << ')';
         return true;
     }
@@ -166,7 +207,7 @@ namespace fps
         lastError_ = std::to_string(code) + ' ' + mysql_stmt_error(stmt);
         if (IsConnectionError(code))
         {
-            LOG_WARN("db") << "connection lost: " << lastError_;
+            LOG_WARN("db") << purpose_ << " connection lost: " << lastError_;
             Close();
             nextConnectMs_ = 0; // Reconnect at once on the next request.
         }
@@ -176,7 +217,7 @@ namespace fps
                                              const unsigned char* hash, const unsigned char* salt, std::uint32_t iterations,
                                              std::uint32_t* accountId)
     {
-        if (!Connect())
+        if (!Ready(&insert_, kInsertSql))
             return Status::Error;
         MYSQL_BIND params[5];
         unsigned long idLength = 0, nickLength = 0;
@@ -211,7 +252,7 @@ namespace fps
 
     Database::Status Database::FindAccount(const std::string& loginId, AccountRow* out)
     {
-        if (!Connect())
+        if (!Ready(&find_, kFindSql))
             return Status::Error;
         MYSQL_BIND param[1];
         unsigned long idLength = 0;
@@ -266,13 +307,48 @@ namespace fps
 
     Database::Status Database::TouchLastLogin(std::uint32_t accountId)
     {
-        if (!Connect())
+        if (!Ready(&touch_, kTouchSql))
             return Status::Error;
         MYSQL_BIND param[1];
         BindUInt(param[0], &accountId);
         if (mysql_stmt_bind_param(touch_, param) != 0 || mysql_stmt_execute(touch_) != 0)
         {
             Fail(touch_);
+            return Status::Error;
+        }
+        return Status::Ok;
+    }
+
+    bool Database::CheckRanking()
+    {
+        return Ready(&rank_, kRankSql);
+    }
+
+    Database::Status Database::AddToRanking(std::uint32_t accountId, const ScoreDelta& delta)
+    {
+        if (!Ready(&rank_, kRankSql))
+            return Status::Error;
+        // Insert values: a new row is 0 + delta, clamped. Update values: the raw deltas.
+        std::int64_t newScore = Clamp(delta.score, kMinScore, kMaxScore);
+        std::int64_t newKills = Clamp(delta.kills, 0, kMaxCount);
+        std::int64_t newDeaths = Clamp(delta.deaths, 0, kMaxCount);
+        std::int64_t addScore = delta.score, addKills = delta.kills, addDeaths = delta.deaths;
+        MYSQL_BIND params[7];
+        BindUInt(params[0], &accountId);
+        BindInt64(params[1], &newScore);
+        BindInt64(params[2], &newKills);
+        BindInt64(params[3], &newDeaths);
+        BindInt64(params[4], &addScore);
+        BindInt64(params[5], &addKills);
+        BindInt64(params[6], &addDeaths);
+        if (mysql_stmt_bind_param(rank_, params) != 0 || mysql_stmt_execute(rank_) != 0)
+        {
+            if (mysql_stmt_errno(rank_) == ER_NO_REFERENCED_ROW_2)
+            {
+                lastError_ = std::string("no such account: ") + mysql_stmt_error(rank_);
+                return Status::NotFound; // The account was deleted: the row can never be written.
+            }
+            Fail(rank_);
             return Status::Error;
         }
         return Status::Ok;

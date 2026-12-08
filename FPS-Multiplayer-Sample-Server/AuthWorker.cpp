@@ -127,7 +127,7 @@ namespace fps
 
     void AuthWorker::RunJobs(DbConfig& config)
     {
-        Database db(config);
+        Database db(config, "auth");
         password::Wipe(config.password); // The Database keeps its own copy.
         // Connect at startup so a wrong DB setting shows in the log at once.
         if (!db.Connect())

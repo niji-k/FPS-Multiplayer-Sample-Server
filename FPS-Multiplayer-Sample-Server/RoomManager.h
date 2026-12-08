@@ -18,6 +18,7 @@
 #include "Chat.h"
 #include "Config.h"
 #include "Game.h"
+#include "RankingWorker.h"
 #include "Room.h"
 #include "auth.pb.h"
 #include "gameplay.pb.h"
@@ -42,7 +43,9 @@ namespace fps
         static constexpr std::uint32_t kMaxPlayersLimit     = 16;
         static constexpr std::size_t   kMaxMembers          = 32; // Players + spectators.
 
-        RoomManager(Transport& transport, const ServerConfig& config, const MapData& map, AuthWorker& auth);
+        // Score changes from every death go to `ranking` (S18).
+        RoomManager(Transport& transport, const ServerConfig& config, const MapData& map, AuthWorker& auth,
+                    RankingWorker& ranking);
 
         std::int64_t TickIntervalMs() const { return game_.TickIntervalMs(); }
         // One game tick for every room (match phases, bullets, snapshots).

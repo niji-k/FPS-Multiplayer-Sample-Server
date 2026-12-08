@@ -54,10 +54,16 @@
     <ClCompile Include="Password.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="RankingWorker.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="RoomManager.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="RoomManagerAuth.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Scoring.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="Text.cpp">
@@ -110,10 +116,16 @@
     <ClInclude Include="Password.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="RankingWorker.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="Room.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="RoomManager.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Scoring.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Text.h">
@@ -146,6 +158,9 @@
       <Filter>Proto</Filter>
     </None>
     <CopyFileToFolders Include="..\config\server.cfg">
+      <Filter>Resource Files</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="..\config\game.cfg">
       <Filter>Resource Files</Filter>
     </CopyFileToFolders>
     <CopyFileToFolders Include="..\config\arena.map">
