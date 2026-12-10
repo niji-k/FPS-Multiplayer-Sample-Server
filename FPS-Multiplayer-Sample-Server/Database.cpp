@@ -15,6 +15,7 @@
 #include "mysqld_error.h"
 
 #include <cstring>
+#include <utility>
 
 namespace fps
 {
@@ -34,6 +35,17 @@ namespace fps
             "score = GREATEST(-2147483648, LEAST(2147483647, score + ?)), "
             "kills = LEAST(4294967295, kills + ?), "
             "deaths = LEAST(4294967295, deaths + ?)";
+        // Ranking page (S8, A78). The order matches the index ix_score (score DESC, account_id).
+        // Every rankings row has its account (FK, ON DELETE CASCADE), so the join drops none.
+        const char* const kPageSql =
+            "SELECT a.nickname, r.score, r.kills, r.deaths FROM rankings r "
+            "JOIN accounts a ON a.account_id = r.account_id "
+            "ORDER BY r.score DESC, r.account_id ASC LIMIT ? OFFSET ?";
+        const char* const kCountSql = "SELECT COUNT(*) FROM rankings";
+        const char* const kHigherSql = "SELECT COUNT(*) FROM rankings WHERE score > ?";
+        const char* const kSelfSql =
+            "SELECT a.nickname, r.score, r.kills, r.deaths FROM rankings r "
+            "JOIN accounts a ON a.account_id = r.account_id WHERE r.account_id = ?";
 
         constexpr std::int64_t kMinScore = -2147483647LL - 1;
         constexpr std::int64_t kMaxScore = 2147483647LL;
@@ -96,6 +108,13 @@ namespace fps
             bind.buffer_type = MYSQL_TYPE_LONGLONG;
             bind.buffer = value;
         }
+
+        void BindInt32(MYSQL_BIND& bind, std::int32_t* value)
+        {
+            std::memset(&bind, 0, sizeof bind);
+            bind.buffer_type = MYSQL_TYPE_LONG;
+            bind.buffer = value;
+        }
     }
 
     bool Database::InitLibrary()
@@ -119,7 +138,7 @@ namespace fps
 
     void Database::Close()
     {
-        MYSQL_STMT** statements[] = { &insert_, &find_, &touch_, &rank_ };
+        MYSQL_STMT** statements[] = { &insert_, &find_, &touch_, &rank_, &page_, &count_, &higher_, &self_ };
         for (MYSQL_STMT** stmt : statements)
         {
             if (*stmt != nullptr)
@@ -352,5 +371,193 @@ namespace fps
             return Status::Error;
         }
         return Status::Ok;
+    }
+
+    Database::Status Database::ReadRankingRows(MYSQL_STMT* stmt, std::vector<RankingRow>* out)
+    {
+        char nickname[kNicknameBufferBytes] = {};
+        unsigned long nickLength = 0;
+        std::int32_t score = 0;
+        std::uint32_t kills = 0, deaths = 0;
+        MYSQL_BIND result[4];
+        BindBuffer(result[0], MYSQL_TYPE_STRING, nickname, sizeof nickname, &nickLength);
+        BindInt32(result[1], &score);
+        BindUInt(result[2], &kills);
+        BindUInt(result[3], &deaths);
+        if (mysql_stmt_execute(stmt) != 0 || mysql_stmt_bind_result(stmt, result) != 0)
+        {
+            Fail(stmt);
+            return Status::Error;
+        }
+        Status status = Status::Ok;
+        for (;;)
+        {
+            const int fetched = mysql_stmt_fetch(stmt);
+            if (fetched == MYSQL_NO_DATA)
+                break;
+            if (fetched == 1)
+            {
+                Fail(stmt); // May close the connection, which frees the statement.
+                status = Status::Error;
+                break;
+            }
+            if (fetched == MYSQL_DATA_TRUNCATED || nickLength > sizeof nickname)
+            {
+                lastError_ = "ranking row does not match the schema (sizes)";
+                status = Status::Error;
+                break;
+            }
+            RankingRow row;
+            row.nickname.assign(nickname, nickLength);
+            row.score = score;
+            row.kills = kills;
+            row.deaths = deaths;
+            out->push_back(std::move(row));
+        }
+        if (conn_ != nullptr)
+        {
+            mysql_stmt_free_result(stmt);
+            mysql_stmt_reset(stmt);
+        }
+        return status;
+    }
+
+    Database::Status Database::ReadCount(MYSQL_STMT* stmt, std::uint32_t* out)
+    {
+        std::int64_t count = 0;
+        MYSQL_BIND result[1];
+        BindInt64(result[0], &count);
+        if (mysql_stmt_execute(stmt) != 0 || mysql_stmt_bind_result(stmt, result) != 0)
+        {
+            Fail(stmt);
+            return Status::Error;
+        }
+        const int fetched = mysql_stmt_fetch(stmt);
+        Status status = Status::Ok;
+        if (fetched == 1)
+        {
+            Fail(stmt);
+            status = Status::Error;
+        }
+        else if (fetched != 0)
+        {
+            lastError_ = "COUNT(*) returned no row";
+            status = Status::Error;
+        }
+        else
+            *out = static_cast<std::uint32_t>(Clamp(count, 0, kMaxCount));
+        if (conn_ != nullptr)
+        {
+            mysql_stmt_free_result(stmt);
+            mysql_stmt_reset(stmt);
+        }
+        return status;
+    }
+
+    Database::Status Database::ReadRanking(std::uint32_t accountId, std::uint32_t offset, std::uint32_t limit,
+                                           RankingPage* out)
+    {
+        *out = RankingPage();
+        // Prepare everything before the transaction starts (a failed prepare may close the connection).
+        if (!Ready(&page_, kPageSql) || !Ready(&count_, kCountSql) || !Ready(&higher_, kHigherSql)
+            || !Ready(&self_, kSelfSql))
+            return Status::Error;
+
+        // Runs a statement without parameters or results. False on failure (LastError).
+        auto run = [this](const char* sql) {
+            if (mysql_query(conn_, sql) == 0)
+                return true;
+            const unsigned int code = mysql_errno(conn_);
+            lastError_ = std::to_string(code) + ' ' + mysql_error(conn_);
+            if (IsConnectionError(code))
+            {
+                LOG_WARN("db") << purpose_ << " connection lost: " << lastError_;
+                Close();
+                nextConnectMs_ = 0;
+            }
+            return false;
+        };
+
+        // One snapshot for the page, the total and the caller's row (A89).
+        if (!run("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"))
+            return Status::Error;
+
+        Status status = Status::Ok;
+        MYSQL_BIND pageParams[2];
+        BindUInt(pageParams[0], &limit);
+        BindUInt(pageParams[1], &offset);
+        if (mysql_stmt_bind_param(page_, pageParams) != 0)
+        {
+            Fail(page_);
+            status = Status::Error;
+        }
+        if (status == Status::Ok)
+            status = ReadRankingRows(page_, &out->entries);
+        if (status == Status::Ok)
+            status = ReadCount(count_, &out->totalPlayers);
+
+        std::int32_t higherThan = 0;
+        MYSQL_BIND higherParam[1];
+        BindInt32(higherParam[0], &higherThan);
+        if (status == Status::Ok && !out->entries.empty())
+        {
+            higherThan = out->entries.front().score;
+            std::uint32_t higher = 0;
+            if (mysql_stmt_bind_param(higher_, higherParam) != 0)
+            {
+                Fail(higher_);
+                status = Status::Error;
+            }
+            else
+                status = ReadCount(higher_, &higher);
+            if (status == Status::Ok)
+                AssignRanks(&out->entries, offset, higher);
+        }
+
+        if (status == Status::Ok)
+        {
+            std::vector<RankingRow> self;
+            MYSQL_BIND selfParam[1];
+            BindUInt(selfParam[0], &accountId);
+            if (mysql_stmt_bind_param(self_, selfParam) != 0)
+            {
+                Fail(self_);
+                status = Status::Error;
+            }
+            else
+                status = ReadRankingRows(self_, &self);
+            if (status == Status::Ok && !self.empty())
+            {
+                higherThan = self.front().score;
+                std::uint32_t higher = 0;
+                if (mysql_stmt_bind_param(higher_, higherParam) != 0)
+                {
+                    Fail(higher_);
+                    status = Status::Error;
+                }
+                else
+                    status = ReadCount(higher_, &higher);
+                if (status == Status::Ok)
+                {
+                    out->hasSelf = true;
+                    out->self = self.front();
+                    out->self.rank = higher + 1;
+                }
+            }
+        }
+
+        // Always end the transaction: the score writes on this connection must commit on
+        // their own again (autocommit). If even that fails, drop the connection.
+        if (conn_ != nullptr && !run("ROLLBACK") && conn_ != nullptr)
+        {
+            LOG_WARN("db") << purpose_ << " connection: ending the ranking read failed (" << lastError_
+                           << "), reconnecting";
+            Close();
+            nextConnectMs_ = 0;
+            status = Status::Error;
+        }
+        if (status != Status::Ok)
+            *out = RankingPage();
+        return status;
     }
 }

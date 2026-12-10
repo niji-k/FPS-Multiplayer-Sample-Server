@@ -8,7 +8,8 @@
 // account's nickname, used as every display_name. One account is online on at most
 // one connection: a second login asks first, then kicks the old one (D19).
 // Register/login work (hashing, MySQL) runs on the AuthWorker thread; results are
-// applied here, on the main thread, by ProcessAuthResults.
+// applied here, on the main thread, by ProcessAuthResults. Ranking page reads (S8) run on
+// the RankingWorker thread; ProcessRankingResults answers them.
 // Rooms are removed when their last member leaves; their chat history goes with them.
 // A session that sends nothing for session.max_offline_ms (server.cfg, default 10 s, D26)
 // is removed as if it had sent ReqLeaveRoom (decision A6) and logged out. Clients ping
@@ -22,6 +23,7 @@
 #include "Room.h"
 #include "auth.pb.h"
 #include "gameplay.pb.h"
+#include "ranking.pb.h"
 #include "room.pb.h"
 
 #include <cstdint>
@@ -67,6 +69,12 @@ namespace fps
         // Applies finished worker results (replies, logins, kicks). Call once per loop.
         void ProcessAuthResults();
 
+        // Ranking page (S8, A78, A88-A89). Logged in only (Dispatcher). One read per session
+        // at a time: another one gets RANKING_BUSY at once.
+        void OnRanking(const std::string& routingId, std::uint32_t requestId, const ReqRanking& req);
+        // Answers finished ranking reads from the RankingWorker. Call once per loop.
+        void ProcessRankingResults();
+
         void OnRoomList(const std::string& routingId, std::uint32_t requestId, const ReqRoomList& req);
         void OnCreateRoom(const std::string& routingId, std::uint32_t requestId, const ReqCreateRoom& req);
         void OnJoinRoom(const std::string& routingId, std::uint32_t requestId, const ReqJoinRoom& req);
@@ -91,6 +99,9 @@ namespace fps
             std::uint64_t authTicket = 0;
             std::uint32_t authRequestId = 0;
             bool kickExisting = false;  // Of the pending login (D19).
+            // A ranking read with the worker (S8): its ticket (0 = none) and request.
+            std::uint64_t rankingTicket = 0;
+            std::uint32_t rankingRequestId = 0;
             std::int64_t lastSeenMs = 0;
             chat::RateLimiter chatLimiter; // Per player, so leaving and rejoining does not reset it.
         };
@@ -109,6 +120,7 @@ namespace fps
 
         Transport& transport_;
         AuthWorker& auth_;
+        RankingWorker& ranking_;
         const ChatConfig chatConfig_;
         const SessionConfig sessionConfig_;
         Game game_;
@@ -118,6 +130,8 @@ namespace fps
         std::unordered_map<std::uint32_t, std::string> online_; // account id -> routing id of its session.
         std::unordered_map<std::uint64_t, std::string> authTickets_; // ticket -> routing id (pending jobs).
         std::uint64_t nextAuthTicket_ = 1;
+        std::unordered_map<std::uint64_t, std::string> rankingTickets_; // ticket -> routing id (pending reads).
+        std::uint64_t nextRankingTicket_ = 1;
         std::uint32_t nextRoomId_ = 1;
         std::uint32_t nextPlayerId_ = 1;
     };

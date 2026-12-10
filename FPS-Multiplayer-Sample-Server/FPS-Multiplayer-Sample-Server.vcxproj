@@ -152,6 +152,7 @@
     <ClCompile Include="RankingWorker.cpp" />
     <ClCompile Include="RoomManager.cpp" />
     <ClCompile Include="RoomManagerAuth.cpp" />
+    <ClCompile Include="RoomManagerRanking.cpp" />
     <ClCompile Include="Scoring.cpp" />
     <ClCompile Include="Text.cpp" />
     <ClCompile Include="Transport.cpp" />
@@ -184,6 +185,7 @@
     <None Include="..\proto\envelope.proto" />
     <None Include="..\proto\gameplay.proto" />
     <None Include="..\proto\match.proto" />
+    <None Include="..\proto\ranking.proto" />
     <None Include="..\proto\room.proto" />
   </ItemGroup>
   <!-- MySQL client (S13, D21): libmysql 8.0.46 headers, import library and DLLs are vendored in this

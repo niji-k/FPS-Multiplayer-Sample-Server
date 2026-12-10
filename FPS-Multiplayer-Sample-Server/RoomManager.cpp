@@ -36,7 +36,7 @@ namespace fps
 
     RoomManager::RoomManager(Transport& transport, const ServerConfig& config, const MapData& map, AuthWorker& auth,
                              RankingWorker& ranking)
-        : transport_(transport), auth_(auth), chatConfig_(config.chat), sessionConfig_(config.session),
+        : transport_(transport), auth_(auth), ranking_(ranking), chatConfig_(config.chat), sessionConfig_(config.session),
           game_(transport, config.match, config.game, map, [this] { roomListDirty_ = true; },
                 [&ranking](const ScoreBook& score) { ranking.Add(score); })
     {

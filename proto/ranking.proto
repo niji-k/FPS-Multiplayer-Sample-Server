@@ -1,0 +1,55 @@
+// Ranking page messages (task P7, decisions D4, A76-A78, A88). Envelope field numbers 500-599.
+//
+// Flow: ReqRanking -> ResRanking. Request/reply only; nothing is pushed. Login required
+// (before login: Envelope.error = ERROR_NOT_AUTHENTICATED, no payload). The client asks
+// when the ranking screen opens and on Refresh.
+//
+// Scores are lifetime per account (A76): each kill adds game.kill_points, each death
+// subtracts game.death_points, so a score may be negative. Only accounts that have scored
+// at least once (one kill or death) are listed; total_players counts them.
+//
+// Order: score desc, then account age (older account first), so a page is stable.
+// Ties share a rank: rank = 1 + number of listed accounts with a higher score
+// (scores 30, 20, 20, 10 -> ranks 1, 2, 2, 4).
+//
+// One ReqRanking per connection at a time: a second one sent before the first is answered
+// gets RANKING_BUSY at once (the first is still answered). The list is read from the
+// database, never from the game loop; scores from the last few seconds of play may not be
+// in it yet.
+
+syntax = "proto3";
+
+package fps;
+
+option csharp_namespace = "Fps.Protocol";
+option optimize_for = SPEED;
+
+enum RankingResult {
+  RANKING_OK = 0;
+  RANKING_BUSY = 1;         // This connection already has a ReqRanking in progress. Wait for its reply.
+  RANKING_UNAVAILABLE = 2;  // Database down, database error, or the server is too busy. The client shows
+                            // "Ranking unavailable" and may retry later (Refresh).
+}
+
+message RankingEntry {
+  uint32 rank = 1;      // 1-based; ties share a rank.
+  string nickname = 2;  // The account's nickname (player text: show it literally, A68).
+  int32 score = 3;      // May be negative.
+  uint32 kills = 4;
+  uint32 deaths = 5;
+}
+
+message ReqRanking {
+  uint32 offset = 1;  // Entries to skip from the top (0 = start at rank 1's first entry).
+  uint32 limit = 2;   // Entries wanted, 1-50. 0 means 50; above 50 is treated as 50.
+}
+
+message ResRanking {
+  RankingResult result = 1;          // Every field below is set only on RANKING_OK.
+  repeated RankingEntry entries = 2; // In ranking order, at most limit; empty past the end.
+  uint32 total_players = 3;          // Listed accounts in all (for "page x of y" or a count).
+  RankingEntry self = 4;             // The caller's own entry; absent (C#: null, C++: has_self() false)
+                                     // if the caller's account has not scored yet. Also present when
+                                     // the caller is on this page (then it equals that entry).
+  uint32 offset = 5;                 // Echo of ReqRanking.offset (entries[0] is entry offset + 1).
+}

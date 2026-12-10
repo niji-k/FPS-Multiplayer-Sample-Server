@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <string>
+#include <vector>
 
 namespace fps
 {
@@ -79,4 +81,33 @@ namespace fps
     // was stored or dropped. Stops at the first Retry: that entry and the rest stay in
     // *book, so the caller can merge newer deltas into them and try again later (A77).
     FlushStats FlushScores(ScoreBook* book, const std::function<ScoreWrite(std::uint32_t, const ScoreDelta&)>& write);
+
+    // Ranking page (task S8, decisions A78, A88-A89).
+    // Limits of ReqRanking.limit: 0 means kRankingPageMax; above it is treated as it.
+    constexpr std::uint32_t kRankingPageMax = 50;
+    std::uint32_t RankingPageLimit(std::uint32_t requested);
+
+    // One row of the ranking page, as read from the database.
+    struct RankingRow
+    {
+        std::uint32_t rank = 0; // 1-based; ties share a rank.
+        std::string nickname;
+        std::int32_t score = 0;
+        std::uint32_t kills = 0;
+        std::uint32_t deaths = 0;
+    };
+
+    struct RankingPage
+    {
+        std::vector<RankingRow> entries; // Score desc, then account id asc.
+        std::uint32_t totalPlayers = 0;  // Accounts with a rankings row.
+        bool hasSelf = false;            // The caller's account has a rankings row.
+        RankingRow self;
+    };
+
+    // Sets the ranks of a page whose first row is entry `offset` (0-based) of the whole
+    // order (score desc). `higherThanFirst` = accounts with a higher score than the first
+    // row. Ties share a rank: rank = 1 + accounts with a higher score, so the first row of
+    // a new score is at its own position (offset + i + 1) and each tie copies the row above.
+    void AssignRanks(std::vector<RankingRow>* rows, std::uint32_t offset, std::uint32_t higherThanFirst);
 }

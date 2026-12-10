@@ -27,7 +27,7 @@
 //   200-299  chat    (P4)
 //   300-399  match   (P5)
 //   400-499  gameplay (P6)
-//   500-599  ranking (P7)
+//   500-599  ranking (P7, ranking.proto)
 // Naming: spec name req_join_room -> message ReqJoinRoom, oneof field req_join_room.
 
 syntax = "proto3";
@@ -38,6 +38,7 @@ import "auth.proto";
 import "chat.proto";
 import "gameplay.proto";
 import "match.proto";
+import "ranking.proto";
 import "room.proto";
 
 option csharp_namespace = "Fps.Protocol";
@@ -105,6 +106,10 @@ message Envelope {
     ResBulletPush res_bullet_push = 412;
     ResHitPush res_hit_push = 413;
     ResDeathPush res_death_push = 414;
+
+    // Ranking 500-599 (ranking.proto, P7)
+    ReqRanking req_ranking = 500;
+    ResRanking res_ranking = 501;
   }
 }
 

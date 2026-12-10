@@ -68,6 +68,7 @@ namespace fps
         case Envelope::kReqLeaveRoom:
         case Envelope::kReqSetLobbyState:
         case Envelope::kReqChat:
+        case Envelope::kReqRanking:
         case Envelope::kReqMove:
         case Envelope::kReqFire:
         case Envelope::kReqReload:
@@ -157,6 +158,9 @@ namespace fps
             break;
         case Envelope::kReqChat:
             rooms_.OnChat(routingId, requestId, envelope.req_chat(), nowMs);
+            break;
+        case Envelope::kReqRanking:
+            rooms_.OnRanking(routingId, requestId, envelope.req_ranking());
             break;
         default:
             break; // Filtered above.

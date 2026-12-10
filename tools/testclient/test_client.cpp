@@ -254,6 +254,13 @@ static Envelope State(PlayerRole role, std::uint32_t ch)
 }
 static Envelope List() { Envelope e; e.mutable_req_room_list(); return e; }
 static Envelope Chat(const std::string& text) { Envelope e; e.mutable_req_chat()->set_text(text); return e; }
+static Envelope RankingReq(std::uint32_t offset, std::uint32_t limit)
+{
+    Envelope e;
+    e.mutable_req_ranking()->set_offset(offset);
+    e.mutable_req_ranking()->set_limit(limit);
+    return e;
+}
 
 static std::string RoomTopic(std::uint32_t roomId)
 {
@@ -314,6 +321,8 @@ static void RunAuthChecks()
     CHECK(x.Request(State(ROLE_PLAYER, 1)).error() == ERROR_NOT_AUTHENTICATED);
     CHECK(x.Request(Chat("hi")).error() == ERROR_NOT_AUTHENTICATED);
     CHECK(x.Request(Logout()).error() == ERROR_NOT_AUTHENTICATED);
+    r = x.Request(RankingReq(0, 0)); // S8: the ranking page needs a login too.
+    CHECK(r.error() == ERROR_NOT_AUTHENTICATED && r.payload_case() == Envelope::PAYLOAD_NOT_SET);
     Envelope reload; reload.mutable_req_reload();
     x.SendRaw(reload.SerializeAsString());
     r = x.Request(Ping(6)); // The next reply is the ping's: the reload got none.
@@ -1166,6 +1175,57 @@ static void RunScoringChecks()
 
 // --- S18: writing pending scores with retries (no server needed) ---
 
+static std::vector<fps::RankingRow> RowsWithScores(std::initializer_list<std::int32_t> scores)
+{
+    std::vector<fps::RankingRow> rows;
+    for (std::int32_t score : scores)
+    {
+        fps::RankingRow row;
+        row.score = score;
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+static bool RanksAre(const std::vector<fps::RankingRow>& rows, std::initializer_list<std::uint32_t> ranks)
+{
+    if (rows.size() != ranks.size())
+        return false;
+    std::size_t i = 0;
+    for (std::uint32_t rank : ranks)
+        if (rows[i++].rank != rank)
+            return false;
+    return true;
+}
+
+// S8 (A78, A88): page size and shared ranks, without a server.
+static void RunRankChecks()
+{
+    std::printf("[S8] ranking page ranks and limits\n");
+    CHECK(RankingPageLimit(0) == 50 && RankingPageLimit(1) == 1 && RankingPageLimit(50) == 50
+          && RankingPageLimit(51) == 50 && RankingPageLimit(4000000000u) == 50);
+
+    // A78's example: 30, 20, 20, 10 -> 1, 2, 2, 4.
+    std::vector<fps::RankingRow> rows = RowsWithScores({ 30, 20, 20, 10 });
+    AssignRanks(&rows, 0, 0);
+    CHECK(RanksAre(rows, { 1, 2, 2, 4 }));
+    // A page that starts inside a tie: the whole order is 30, 20, 20, | 20, 20, 10, 10, 5 (offset 3).
+    // One account (30) is above the first row, so it is rank 2 like the two 20s before the page.
+    rows = RowsWithScores({ 20, 20, 10, 10, 5 });
+    AssignRanks(&rows, 3, 1);
+    CHECK(RanksAre(rows, { 2, 2, 6, 6, 8 }));
+    // Negative scores and a page where all are tied.
+    rows = RowsWithScores({ -3, -6, -6 });
+    AssignRanks(&rows, 0, 0);
+    CHECK(RanksAre(rows, { 1, 2, 2 }));
+    rows = RowsWithScores({ 0, 0, 0 });
+    AssignRanks(&rows, 7, 2);
+    CHECK(RanksAre(rows, { 3, 3, 3 }));
+    rows.clear();
+    AssignRanks(&rows, 5, 0);
+    CHECK(rows.empty());
+}
+
 static void RunFlushChecks()
 {
     std::printf("[S18] pending score writes\n");
@@ -1517,13 +1577,13 @@ static bool OpenTestDb()
     return true;
 }
 
-struct RankingRow
+struct DbRankingRow
 {
     long long score = 0, kills = 0, deaths = 0;
 };
 
 // 1 = row found, 0 = no row, -1 = error (printed).
-static int ReadRanking(const std::string& loginId, RankingRow* out)
+static int ReadRanking(const std::string& loginId, DbRankingRow* out)
 {
     static const char* const kSql =
         "SELECT r.score, r.kills, r.deaths FROM rankings r JOIN accounts a ON a.account_id = r.account_id "
@@ -1562,11 +1622,11 @@ static bool RankingIs(const std::string& name, bool expectRow, long long score, 
                       int timeoutMs = 3000)
 {
     const auto start = std::chrono::steady_clock::now();
-    RankingRow row;
+    DbRankingRow row;
     int found = -1;
     for (;;)
     {
-        row = RankingRow();
+        row = DbRankingRow();
         found = ReadRanking(TestId(name), &row);
         const bool match = expectRow ? found == 1 && row.score == score && row.kills == kills && row.deaths == deaths
                                      : found == 0;
@@ -1580,6 +1640,76 @@ static bool RankingIs(const std::string& name, bool expectRow, long long score, 
                 found == 1 ? "row" : found == 0 ? "no row" : "error", row.score, row.kills, row.deaths,
                 expectRow ? "row" : "no row", score, kills, deaths);
     return false;
+}
+
+// One BIGINT from fps_test: `sql` returns one row with one number; params are BIGINT
+// (numbers) or one string (`text`, bound after them). -1 on error (printed).
+static long long DbNumber(const char* sql, std::initializer_list<long long> numbers, const std::string* text = nullptr)
+{
+    MYSQL_STMT* stmt = mysql_stmt_init(g_db);
+    std::vector<long long> values(numbers);
+    std::vector<MYSQL_BIND> params(values.size() + (text != nullptr ? 1 : 0));
+    for (std::size_t i = 0; i < values.size(); ++i)
+    {
+        std::memset(&params[i], 0, sizeof params[i]);
+        params[i].buffer_type = MYSQL_TYPE_LONGLONG;
+        params[i].buffer = &values[i];
+    }
+    unsigned long textLength = text != nullptr ? static_cast<unsigned long>(text->size()) : 0;
+    if (text != nullptr)
+    {
+        MYSQL_BIND& p = params.back();
+        std::memset(&p, 0, sizeof p);
+        p.buffer_type = MYSQL_TYPE_STRING;
+        p.buffer = const_cast<char*>(text->data());
+        p.buffer_length = textLength;
+        p.length = &textLength;
+    }
+    long long value = -1;
+    MYSQL_BIND result[1] = {};
+    result[0].buffer_type = MYSQL_TYPE_LONGLONG;
+    result[0].buffer = &value;
+    bool ok = stmt != nullptr && mysql_stmt_prepare(stmt, sql, static_cast<unsigned long>(std::strlen(sql))) == 0
+              && (params.empty() || mysql_stmt_bind_param(stmt, params.data()) == 0) && mysql_stmt_execute(stmt) == 0
+              && mysql_stmt_bind_result(stmt, result) == 0 && mysql_stmt_fetch(stmt) == 0;
+    if (!ok)
+    {
+        std::printf("  query failed (%s): %s\n", sql, stmt != nullptr ? mysql_stmt_error(stmt) : "mysql_stmt_init");
+        value = -1;
+    }
+    if (stmt != nullptr)
+        mysql_stmt_close(stmt);
+    return value;
+}
+
+// The page rules (A78) on one ResRanking: score desc; a tie copies the rank above; a new
+// score is at its own position (offset + i + 1); the first rank is 1 + accounts with a
+// higher score (read from fps_test). Prints the first broken rule.
+static bool PageRulesHold(const ResRanking& res)
+{
+    for (int i = 0; i < res.entries_size(); ++i)
+    {
+        const RankingEntry& entry = res.entries(i);
+        std::uint32_t expected = 0;
+        if (i == 0)
+            expected = static_cast<std::uint32_t>(
+                1 + DbNumber("SELECT COUNT(*) FROM rankings WHERE score > ?", { entry.score() }));
+        else if (entry.score() > res.entries(i - 1).score())
+        {
+            std::printf("  page: entry %d score %d above %d\n", i, entry.score(), res.entries(i - 1).score());
+            return false;
+        }
+        else if (entry.score() == res.entries(i - 1).score())
+            expected = res.entries(i - 1).rank();
+        else
+            expected = res.offset() + static_cast<std::uint32_t>(i) + 1;
+        if (entry.rank() != expected)
+        {
+            std::printf("  page: entry %d (score %d) rank %u, expected %u\n", i, entry.score(), entry.rank(), expected);
+            return false;
+        }
+    }
+    return true;
 }
 
 // --- T3: match loop and gameplay against a server started with match.cfg (S6, S7) ---
@@ -2140,6 +2270,104 @@ static void RunMatchSuite(const std::string& cfgArg, const std::string& gameCfgA
     CHECK(RankingIs("dave", true, kp, 1, 0));
     CHECK(RankingIs("olive", false, 0, 0, 0, 0));
     CHECK(RankingIs("erin", false, 0, 0, 0, 0));
+
+    // --- S8: the ranking page, served from the same rows (A78, A88, A89) ---
+    // fps_test keeps every earlier run's rows, so the expected ranks come from the table itself.
+    std::printf("[S8] ranking page from fps_test\n");
+    const long long total = DbNumber("SELECT COUNT(*) FROM rankings", {});
+    const std::string aliceLogin = TestId("alice");
+    const long long aliceAccount = DbNumber("SELECT account_id FROM accounts WHERE login_id = ?", {}, &aliceLogin);
+    const long long aliceScore = kp - dp;
+    const long long aliceRank = 1 + DbNumber("SELECT COUNT(*) FROM rankings WHERE score > ?", { aliceScore });
+    // Alice's place in the whole order (score desc, account id asc), 0-based.
+    const long long alicePos = DbNumber("SELECT COUNT(*) FROM rankings WHERE score > ? OR (score = ? AND account_id < ?)",
+                                        { aliceScore, aliceScore, aliceAccount });
+    CHECK(total >= 4 && aliceAccount > 0 && aliceRank > 0 && alicePos >= 0);
+    const auto selfIs = [](const ResRanking& res, const std::string& nick, long long score, long long kills,
+                           long long deaths) {
+        const long long rank = 1 + DbNumber("SELECT COUNT(*) FROM rankings WHERE score > ?", { score });
+        const bool ok = res.has_self() && res.self().nickname() == nick && res.self().score() == score
+                        && res.self().kills() == kills && res.self().deaths() == deaths && res.self().rank() == rank;
+        if (!ok)
+            std::printf("  self: %s %s %d/%u/%u rank %u; expected %s %lld/%lld/%lld rank %lld\n",
+                        res.has_self() ? "row" : "no row", res.self().nickname().c_str(), res.self().score(),
+                        res.self().kills(), res.self().deaths(), res.self().rank(), nick.c_str(), score, kills,
+                        deaths, rank);
+        return ok;
+    };
+
+    // Top page with the default limit (0 = 50).
+    r = a.Request(RankingReq(0, 0));
+    const ResRanking top = r.res_ranking();
+    CHECK(r.error() == ERROR_NONE && r.has_res_ranking() && top.result() == RANKING_OK && top.offset() == 0
+          && top.total_players() == total && top.entries_size() == std::min<long long>(50, total));
+    CHECK(top.entries_size() > 0 && top.entries(0).rank() == 1 && PageRulesHold(top));
+    CHECK(selfIs(top, a.nick, aliceScore, 1, 1));
+
+    // Alice's own part of the list: she is entry alicePos, shown with her shared rank.
+    const std::uint32_t around = static_cast<std::uint32_t>(alicePos >= 2 ? alicePos - 2 : 0);
+    r = a.Request(RankingReq(around, 5));
+    const ResRanking nearby = r.res_ranking();
+    const int at = static_cast<int>(alicePos - around);
+    CHECK(nearby.result() == RANKING_OK && nearby.offset() == around && nearby.total_players() == total
+          && nearby.entries_size() == std::min<long long>(5, total - around) && PageRulesHold(nearby));
+    CHECK(at < nearby.entries_size() && nearby.entries(at).nickname() == a.nick && nearby.entries(at).score() == aliceScore
+          && nearby.entries(at).kills() == 1 && nearby.entries(at).deaths() == 1
+          && static_cast<long long>(nearby.entries(at).rank()) == aliceRank);
+
+    // Limits (A88): 3 gives 3; above 50 gives 50 at most; an offset past the end gives no
+    // entries, but the total and the caller's own row.
+    r = a.Request(RankingReq(0, 3));
+    CHECK(r.res_ranking().result() == RANKING_OK && r.res_ranking().entries_size() == 3);
+    r = a.Request(RankingReq(0, 1000));
+    CHECK(r.res_ranking().result() == RANKING_OK && r.res_ranking().entries_size() == std::min<long long>(50, total));
+    r = a.Request(RankingReq(static_cast<std::uint32_t>(total), 10));
+    CHECK(r.res_ranking().result() == RANKING_OK && r.res_ranking().entries_size() == 0
+          && r.res_ranking().total_players() == total && r.res_ranking().offset() == total
+          && selfIs(r.res_ranking(), a.nick, aliceScore, 1, 1));
+
+    // Bob is below zero; Dave scored only the kill that landed after he left.
+    r = b.Request(RankingReq(0, 1));
+    CHECK(r.res_ranking().result() == RANKING_OK && selfIs(r.res_ranking(), b.nick, -2 * dp, 0, 2));
+    r = d.Request(RankingReq(0, 1));
+    CHECK(r.res_ranking().result() == RANKING_OK && selfIs(r.res_ranking(), d.nick, kp, 1, 0));
+    // Olive never scored: the page is served, without a row of her own.
+    r = o.Request(RankingReq(0, 5));
+    CHECK(r.res_ranking().result() == RANKING_OK && !r.res_ranking().has_self()
+          && r.res_ranking().total_players() == total && r.res_ranking().entries_size() == std::min<long long>(5, total));
+
+    // One read per connection (A89): of a burst of 4, the first is answered RANKING_OK and
+    // the ones that arrive while it is with the worker get RANKING_BUSY at once.
+    {
+        const std::uint32_t firstId = g_nextReq;
+        for (int i = 0; i < 4; ++i)
+        {
+            Envelope req = RankingReq(0, 50);
+            req.set_request_id(g_nextReq++);
+            o.SendRaw(req.SerializeAsString());
+        }
+        int ok = 0, busy = 0, other = 0;
+        bool firstOk = false;
+        for (int i = 0; i < 4; ++i)
+        {
+            const Envelope reply = o.Recv();
+            const bool ranking = reply.error() == ERROR_NONE && reply.has_res_ranking();
+            if (ranking && reply.res_ranking().result() == RANKING_OK)
+            {
+                ++ok;
+                firstOk = firstOk || reply.request_id() == firstId;
+            }
+            else if (ranking && reply.res_ranking().result() == RANKING_BUSY && reply.res_ranking().entries_size() == 0
+                     && !reply.res_ranking().has_self())
+                ++busy;
+            else
+                ++other;
+        }
+        CHECK(firstOk && busy >= 1 && ok + busy == 4 && other == 0);
+        if (busy == 0)
+            std::printf("  (no RANKING_BUSY: every read finished before the next request arrived)\n");
+        CHECK(o.Request(RankingReq(0, 1)).res_ranking().result() == RANKING_OK); // Free again.
+    }
 }
 
 
@@ -2233,6 +2461,7 @@ int main(int argc, char** argv)
     RunAuthRuleChecks();
     RunScoringChecks();
     RunFlushChecks();
+    RunRankChecks();
     if (argc == 2 && std::string(argv[1]) == "--parser")
     {
         std::printf("passed %d, failed %d\n", g_pass, g_fail);

@@ -62,6 +62,10 @@ namespace fps
         Status AddToRanking(std::uint32_t accountId, const ScoreDelta& delta);
         // Prepares the ranking statement now, so a missing table shows at startup.
         bool CheckRanking();
+        // The ranking page (S8, A78, A89): `limit` rows from entry `offset` (0-based) in the
+        // order score desc, account id asc; the total; and `accountId`'s own row, if it has
+        // one. Read in one read-only transaction (one snapshot), so the three agree.
+        Status ReadRanking(std::uint32_t accountId, std::uint32_t offset, std::uint32_t limit, RankingPage* out);
 
         // The last error, for the log. MySQL's text; never contains the DB password.
         const std::string& LastError() const { return lastError_; }
@@ -73,6 +77,9 @@ namespace fps
         bool Ready(MYSQL_STMT** stmt, const char* sql);
         // Records the statement's error. Closes the connection if it was a connection error.
         void Fail(MYSQL_STMT* stmt);
+        // Ranking reads (S8). Each runs one prepared SELECT and frees its result.
+        Status ReadRankingRows(MYSQL_STMT* stmt, std::vector<RankingRow>* out);
+        Status ReadCount(MYSQL_STMT* stmt, std::uint32_t* out);
 
         DbConfig config_;
         const char* purpose_;
@@ -81,6 +88,10 @@ namespace fps
         MYSQL_STMT* find_ = nullptr;
         MYSQL_STMT* touch_ = nullptr;
         MYSQL_STMT* rank_ = nullptr;
+        MYSQL_STMT* page_ = nullptr;   // Ranking page rows (S8).
+        MYSQL_STMT* count_ = nullptr;  // Rows in rankings.
+        MYSQL_STMT* higher_ = nullptr; // Rows with a higher score.
+        MYSQL_STMT* self_ = nullptr;   // One account's row.
         std::int64_t nextConnectMs_ = 0;
         std::string lastError_;
     };

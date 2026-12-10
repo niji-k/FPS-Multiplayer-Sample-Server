@@ -54,4 +54,23 @@ namespace fps
         }
         return stats;
     }
+
+    std::uint32_t RankingPageLimit(std::uint32_t requested)
+    {
+        return requested == 0 || requested > kRankingPageMax ? kRankingPageMax : requested;
+    }
+
+    void AssignRanks(std::vector<RankingRow>* rows, std::uint32_t offset, std::uint32_t higherThanFirst)
+    {
+        for (std::size_t i = 0; i < rows->size(); ++i)
+        {
+            RankingRow& row = (*rows)[i];
+            if (i == 0)
+                row.rank = higherThanFirst + 1;
+            else if (row.score == (*rows)[i - 1].score)
+                row.rank = (*rows)[i - 1].rank;
+            else
+                row.rank = offset + static_cast<std::uint32_t>(i) + 1;
+        }
+    }
 }

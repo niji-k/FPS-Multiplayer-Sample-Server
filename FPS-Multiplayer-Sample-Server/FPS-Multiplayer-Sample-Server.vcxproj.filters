@@ -63,6 +63,9 @@
     <ClCompile Include="RoomManagerAuth.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="RoomManagerRanking.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Scoring.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -152,6 +155,9 @@
       <Filter>Proto</Filter>
     </None>
     <None Include="..\proto\match.proto">
+      <Filter>Proto</Filter>
+    </None>
+    <None Include="..\proto\ranking.proto">
       <Filter>Proto</Filter>
     </None>
     <None Include="..\proto\room.proto">

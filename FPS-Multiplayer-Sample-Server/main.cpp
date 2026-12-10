@@ -344,6 +344,8 @@ int wmain(int argc, wchar_t** argv)
             }
             // Finished register/login work from the auth worker (replies at most one wait late).
             rooms.ProcessAuthResults();
+            // Finished ranking page reads from the ranking worker (S8; the same delay).
+            rooms.ProcessRankingResults();
 
             const std::int64_t nowMs = fps::SteadyMs();
             if (nowMs >= nextTickMs)
